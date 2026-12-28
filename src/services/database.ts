@@ -1,6 +1,6 @@
-// Framework-agnostic storage wrapper (no grammY/Hono imports).
-// Uses the KV binding if configured in wrangler.jsonc; otherwise no-ops.
-// Add D1 queries here as the schema grows, and reuse from bot/, routes/, cron.
+// Low-level key/value access over the D1 `store` table (see migrations/).
+// Application code should prefer createStorage() in ./storage.ts; this is
+// the generic primitive it is built on. No-ops when no DB binding exists.
 
 export interface Database {
   get(key: string): Promise<string | null>;
@@ -9,19 +9,33 @@ export interface Database {
 }
 
 export function createDatabase(env: CloudflareBindings): Database {
-  const kv = (env as { KV?: KVNamespace }).KV;
+  const db = (env as { DB?: D1Database }).DB;
 
   return {
     async get(key) {
-      return kv ? kv.get(key) : null;
+      if (!db) return null;
+      const row = await db
+        .prepare("SELECT value, expires_at FROM store WHERE key = ?")
+        .bind(key)
+        .first<{ value: string; expires_at: number | null }>();
+      if (!row) return null;
+      if (row.expires_at !== null && row.expires_at <= Date.now()) return null;
+      return row.value;
     },
     async put(key, value, ttlSeconds) {
-      if (!kv) return;
-      await kv.put(key, value, ttlSeconds ? { expirationTtl: ttlSeconds } : undefined);
+      if (!db) return;
+      const expiresAt = ttlSeconds ? Date.now() + ttlSeconds * 1000 : null;
+      await db
+        .prepare(
+          "INSERT INTO store (key, value, expires_at) VALUES (?, ?, ?) " +
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+        )
+        .bind(key, value, expiresAt)
+        .run();
     },
     async delete(key) {
-      if (!kv) return;
-      await kv.delete(key);
+      if (!db) return;
+      await db.prepare("DELETE FROM store WHERE key = ?").bind(key).run();
     },
   };
 }

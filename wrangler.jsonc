@@ -16,13 +16,14 @@
     // e.g. "BOT_INFO": "{\"id\":123,\"is_bot\":true,\"first_name\":\"FirstBidAlerts\",\"username\":\"FirstBidAlertsBot\"}"
     // "BOT_INFO": ""
   },
-  "kv_namespaces": [
+  "d1_databases": [
     {
-      "binding": "KV",
-      // Create with: npx wrangler kv namespace create KV
-      // then paste the printed id (and preview_id) here.
-      "id": "00000000000000000000000000000000",
-      "preview_id": "00000000000000000000000000000000"
+      "binding": "DB",
+      // Create with: npx wrangler d1 create firstbid
+      // then paste the printed database_id here.
+      "database_name": "firstbid",
+      "database_id": "00000000000000000000000000000000",
+      "migrations_dir": "migrations"
     }
   ]
   // Secrets (do NOT put here): BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, INGEST_WEBHOOK_SECRET

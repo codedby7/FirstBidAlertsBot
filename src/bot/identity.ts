@@ -47,6 +47,7 @@ export const BOT_IDENTITY = {
     { command: "resume", description: "Resume alerts", help: "/resume — resume alerts" },
     { command: "test", description: "Preview a sample job alert", help: "/test — preview a sample job alert" },
     { command: "found", description: "Browse found jobs (filter: running/finished)", help: "/found — browse jobs matching your keywords already listed; /found running or /found finished to filter" },
+    { command: "refresh", description: "Force-fetch feeds now (once per hour)", help: "/refresh — force-fetch all feeds now (once per hour per user)" },
     { command: "help", description: "Show help", help: "/help — this help" },
   ] as BotCommandInfo[],
 } as const;

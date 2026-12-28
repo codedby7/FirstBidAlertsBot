@@ -9,7 +9,8 @@ import {
   type JobItem,
 } from "./feeds";
 import { findMatch, jobKey, jobStatus, sha256Hex } from "./matcher";
-import { createStorage } from "./storage";
+import { createStorage, FORCE_FETCH_USER_COOLDOWN_MS } from "./storage";
+import { FORCE_FETCH_GLOBAL_GAP_SECONDS } from "../utils/constants";
 
 export interface ProcessResult {
   duplicate: boolean;
@@ -94,13 +95,19 @@ export interface PollStats {
   skippedInterval: number;
   /** Feeds answered 304 to the conditional request (unchanged). */
   notModified: number;
+  /** Force-poll only: feeds skipped by the global 1-minute gap. */
+  skippedGlobalGap: number;
 }
 
-export async function pollFeeds(env: CloudflareBindings): Promise<PollStats> {
+export async function pollFeeds(
+  env: CloudflareBindings,
+  options?: { force?: boolean },
+): Promise<PollStats> {
+  const force = options?.force ?? false;
   const storage = createStorage(env);
   const stats: PollStats = {
     feeds: 0, items: 0, matched: 0, sent: 0, duplicates: 0,
-    feedErrors: 0, skippedInterval: 0, notModified: 0,
+    feedErrors: 0, skippedInterval: 0, notModified: 0, skippedGlobalGap: 0,
   };
   const now = Date.now();
   for (const feed of getFeeds(env)) {
@@ -108,11 +115,23 @@ export async function pollFeeds(env: CloudflareBindings): Promise<PollStats> {
     const urlHash = await sha256Hex(feed.url);
     const state = await storage.getFeedState(urlHash);
 
-    // Per-feed interval gate: don't fetch more often than the feed's schedule.
-    const intervalMs = (feed.intervalMinutes ?? DEFAULT_FEED_INTERVAL_MINUTES) * 60_000;
-    if (state.lastPolledAt && now - state.lastPolledAt < intervalMs) {
-      stats.skippedInterval++;
-      continue;
+    if (force) {
+      // Global gap: the same feed can't be force-fetched by anyone more
+      // than once per minute (per-user fairness is handled by the caller).
+      if (
+        state.lastForcedAt &&
+        now - state.lastForcedAt < FORCE_FETCH_GLOBAL_GAP_SECONDS * 1000
+      ) {
+        stats.skippedGlobalGap++;
+        continue;
+      }
+    } else {
+      // Per-feed interval gate: don't fetch more often than the schedule.
+      const intervalMs = (feed.intervalMinutes ?? DEFAULT_FEED_INTERVAL_MINUTES) * 60_000;
+      if (state.lastPolledAt && now - state.lastPolledAt < intervalMs) {
+        stats.skippedInterval++;
+        continue;
+      }
     }
 
     let result: Awaited<ReturnType<typeof fetchFeedWithState>>;
@@ -123,7 +142,13 @@ export async function pollFeeds(env: CloudflareBindings): Promise<PollStats> {
       // cron tick), and continue with the rest.
       stats.feedErrors++;
       console.error(`Feed ${feed.url} failed:`, err instanceof Error ? err.message : err);
-      await storage.saveFeedState(urlHash, { ...state, lastPolledAt: now }).catch(() => {});
+      await storage
+        .saveFeedState(urlHash, {
+          ...state,
+          lastPolledAt: now,
+          ...(force ? { lastForcedAt: now } : {}),
+        })
+        .catch(() => {});
       continue;
     }
 
@@ -131,6 +156,7 @@ export async function pollFeeds(env: CloudflareBindings): Promise<PollStats> {
       etag: result.etag ?? state.etag,
       lastModified: result.lastModified ?? state.lastModified,
       lastPolledAt: now,
+      lastForcedAt: force ? now : state.lastForcedAt,
     });
 
     if (result.notModified) {
@@ -151,4 +177,28 @@ export async function pollFeeds(env: CloudflareBindings): Promise<PollStats> {
     }
   }
   return stats;
+}
+
+export type ForcePollResult =
+  | { allowed: false; retryAfterMs: number }
+  | { allowed: true; stats: PollStats };
+
+/**
+ * User-triggered refresh (/refresh):
+ * - per-user limit: each user may force-fetch once per hour;
+ * - global gap: pollFeeds(force) additionally skips any feed force-fetched
+ *   by anyone within the last minute.
+ * The user's hour is consumed when the refresh is allowed, even if some
+ * feeds were skipped by the global gap.
+ */
+export async function forcePollFeeds(env: CloudflareBindings, userId: number): Promise<ForcePollResult> {
+  const storage = createStorage(env);
+  const user = await storage.ensureUser(userId);
+  const now = Date.now();
+  if (user.lastForceFetchAt && now - user.lastForceFetchAt < FORCE_FETCH_USER_COOLDOWN_MS) {
+    return { allowed: false, retryAfterMs: FORCE_FETCH_USER_COOLDOWN_MS - (now - user.lastForceFetchAt) };
+  }
+  await storage.touchForceFetch(userId);
+  const stats = await pollFeeds(env, { force: true });
+  return { allowed: true, stats };
 }
