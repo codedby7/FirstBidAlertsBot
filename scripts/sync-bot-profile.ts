@@ -24,13 +24,12 @@ function loadDevVars(): void {
 
 async function setProfilePhoto(token: string, path: string): Promise<void> {
   const fileName = basename(path);
+  const bytes = readFileSync(path);
+  // Sniff magic bytes rather than trusting the extension (e.g. PNG data in a .jpg file).
+  const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
   const form = new FormData();
   form.append("photo", JSON.stringify({ type: "static", photo: `attach://${fileName}` }));
-  form.append(
-    fileName,
-    new Blob([readFileSync(path)], { type: fileName.endsWith(".png") ? "image/png" : "image/jpeg" }),
-    fileName,
-  );
+  form.append(fileName, new Blob([bytes], { type: isPng ? "image/png" : "image/jpeg" }), fileName);
   const res = await fetch(`https://api.telegram.org/bot${token}/setMyProfilePhoto`, {
     method: "POST",
     body: form,
