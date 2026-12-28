@@ -60,7 +60,10 @@ curl -X POST https://<your-worker>.workers.dev/webhook/job \
   We Work Remotely (all/programming/design/devops), Remote OK, Remotive,
   Jobicy, Working Nomads, Himalayas APIs, and Hacker News “Who is hiring”
   (Algolia). Override with a comma-separated `FEED_URLS` var/secret — the
-  parser (RSS or JSON API) is inferred from each URL.
+  parser (RSS or JSON API) is inferred from each URL. Each feed has a custom
+  `intervalMinutes` poll schedule (5–60m; cron still fires every 5m), and
+  feeds are fetched conditionally with stored ETag/`Last-Modified`
+  validators (304 = unchanged, body skipped) where the server supports them.
 - Storage: KV binding `KV` (`user:{id}` records, `seen:{hash}` dedupe keys).
   Without KV configured, an in-memory fallback keeps local dev working.
 - Cron: `*/5 * * * *` in `wrangler.jsonc` → `scheduled` in `src/index.ts`.

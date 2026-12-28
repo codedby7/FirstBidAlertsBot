@@ -28,29 +28,35 @@ export interface FeedConfig {
   name: string;
   url: string;
   format?: FeedFormat;
+  /** Minutes between polls for this feed (cron fires every 5m; feeds are
+   *  skipped until their interval elapses). Default DEFAULT_FEED_INTERVAL_MINUTES. */
+  intervalMinutes?: number;
 }
+
+export const DEFAULT_FEED_INTERVAL_MINUTES = 5;
 
 export const DEFAULT_FEEDS: FeedConfig[] = [
   // Direct freelance & gig boards
-  { name: "Freelancer.com", url: "https://www.freelancer.com/rss.xml", format: "rss" },
-  { name: "Authentic Jobs", url: "https://authenticjobs.com/feed/", format: "rss" },
-  { name: "ProBlogger", url: "https://problogger.com/jobs/feed/", format: "rss" },
+  { name: "Freelancer.com", url: "https://www.freelancer.com/rss.xml", format: "rss", intervalMinutes: 5 },
+  { name: "Authentic Jobs", url: "https://authenticjobs.com/feed/", format: "rss", intervalMinutes: 60 },
+  { name: "ProBlogger", url: "https://problogger.com/jobs/feed/", format: "rss", intervalMinutes: 60 },
   // Remote dev / automation / tech boards
-  { name: "We Work Remotely", url: "https://weworkremotely.com/remote-jobs.rss", format: "rss" },
-  { name: "We Work Remotely · Programming", url: "https://weworkremotely.com/categories/remote-programming-jobs.rss", format: "rss" },
-  { name: "We Work Remotely · Design", url: "https://weworkremotely.com/categories/remote-design-jobs.rss", format: "rss" },
-  { name: "We Work Remotely · DevOps", url: "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss", format: "rss" },
-  { name: "Remote OK", url: "https://remoteok.com/api", format: "remoteok" },
-  { name: "Remotive", url: "https://remotive.com/api/remote-jobs", format: "remotive" },
-  { name: "Jobicy", url: "https://jobicy.com/api/v2/remote-jobs", format: "jobicy" },
-  { name: "Working Nomads", url: "https://www.workingnomads.com/api/exposed_jobs/", format: "workingnomads" },
+  { name: "We Work Remotely", url: "https://weworkremotely.com/remote-jobs.rss", format: "rss", intervalMinutes: 5 },
+  { name: "We Work Remotely · Programming", url: "https://weworkremotely.com/categories/remote-programming-jobs.rss", format: "rss", intervalMinutes: 5 },
+  { name: "We Work Remotely · Design", url: "https://weworkremotely.com/categories/remote-design-jobs.rss", format: "rss", intervalMinutes: 15 },
+  { name: "We Work Remotely · DevOps", url: "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss", format: "rss", intervalMinutes: 15 },
+  { name: "Remote OK", url: "https://remoteok.com/api", format: "remoteok", intervalMinutes: 5 },
+  { name: "Remotive", url: "https://remotive.com/api/remote-jobs", format: "remotive", intervalMinutes: 15 },
+  { name: "Jobicy", url: "https://jobicy.com/api/v2/remote-jobs", format: "jobicy", intervalMinutes: 15 },
+  { name: "Working Nomads", url: "https://www.workingnomads.com/api/exposed_jobs/", format: "workingnomads", intervalMinutes: 15 },
   // Startup & community hiring
   {
     name: "Hacker News · Who is hiring",
     url: "https://hn.algolia.com/api/v1/search_by_date?tags=comment,ask_hn&query=freelance",
     format: "hn",
+    intervalMinutes: 60,
   },
-  { name: "Himalayas", url: "https://himalayas.app/jobs/api", format: "himalayas" },
+  { name: "Himalayas", url: "https://himalayas.app/jobs/api", format: "himalayas", intervalMinutes: 30 },
 ];
 
 /** Infer the parser from the URL (used for FEED_URLS overrides). */
@@ -65,12 +71,13 @@ export function formatForUrl(url: string): FeedFormat {
   return "rss";
 }
 
-/** FEED_URLS env (comma-separated URLs) overrides the defaults. */
+/** FEED_URLS env (comma-separated URLs) overrides the defaults.
+ *  FEED_INTERVAL_MINUTES sets the poll interval for overridden feeds (default 5). */
 export function getFeeds(env: CloudflareBindings): FeedConfig[] {
-  const override = (env as { FEED_URLS?: string }).FEED_URLS;
-  if (override?.trim()) {
-    return override
-      .split(",")
+  const e = env as { FEED_URLS?: string; FEED_INTERVAL_MINUTES?: string };
+  if (e.FEED_URLS?.trim()) {
+    const interval = Number.parseInt(e.FEED_INTERVAL_MINUTES ?? "", 10) || DEFAULT_FEED_INTERVAL_MINUTES;
+    return e.FEED_URLS.split(",")
       .map((u) => u.trim())
       .filter(Boolean)
       .map((url) => {
@@ -80,7 +87,7 @@ export function getFeeds(env: CloudflareBindings): FeedConfig[] {
         } catch {
           // keep raw string as name
         }
-        return { name, url, format: formatForUrl(url) };
+        return { name, url, format: formatForUrl(url), intervalMinutes: interval };
       });
   }
   return DEFAULT_FEEDS;
@@ -288,13 +295,47 @@ const JSON_PARSERS: Record<Exclude<FeedFormat, "rss">, (data: unknown, source: s
   hn: parseHnAlgolia,
 };
 
-export async function fetchFeed(feed: FeedConfig): Promise<JobItem[]> {
+export interface FetchFeedResult {
+  jobs: JobItem[];
+  /** True when the server replied 304 (ETag/Last-Modified unchanged). */
+  notModified: boolean;
+  etag?: string;
+  lastModified?: string;
+}
+
+/**
+ * Fetch a feed, sending stored validators (If-None-Match / If-Modified-Since)
+ * when available. Feeds that send neither (Remote OK, Freelancer.com) simply
+ * return fresh validators as undefined and are re-downloaded every poll —
+ * the per-feed interval gate in pollFeeds still limits how often that happens.
+ */
+export async function fetchFeedWithState(
+  feed: FeedConfig,
+  state?: { etag?: string; lastModified?: string },
+): Promise<FetchFeedResult> {
   const format = feed.format ?? formatForUrl(feed.url);
-  const res = await fetch(feed.url, {
-    headers: { "user-agent": "FirstBidAlertsBot/1.0 (Cloudflare Workers)" },
-    signal: AbortSignal.timeout(10_000),
-  });
+  const headers: Record<string, string> = {
+    "user-agent": "FirstBidAlertsBot/1.0 (Cloudflare Workers)",
+  };
+  if (state?.etag) headers["if-none-match"] = state.etag;
+  if (state?.lastModified) headers["if-modified-since"] = state.lastModified;
+
+  const res = await fetch(feed.url, { headers, signal: AbortSignal.timeout(10_000) });
+  const etag = res.headers.get("etag") ?? undefined;
+  const lastModified = res.headers.get("last-modified") ?? undefined;
+
+  if (res.status === 304) {
+    return { jobs: [], notModified: true, etag: etag ?? state?.etag, lastModified: lastModified ?? state?.lastModified };
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  if (format === "rss") return parseFeed(await res.text(), feed.name);
-  return JSON_PARSERS[format](await res.json(), feed.name);
+
+  const jobs =
+    format === "rss"
+      ? parseFeed(await res.text(), feed.name)
+      : JSON_PARSERS[format](await res.json(), feed.name);
+  return { jobs, notModified: false, etag, lastModified };
+}
+
+export async function fetchFeed(feed: FeedConfig): Promise<JobItem[]> {
+  return (await fetchFeedWithState(feed)).jobs;
 }

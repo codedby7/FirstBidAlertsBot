@@ -8,6 +8,9 @@ WEBHOOK_SECRET=
 INGEST_WEBHOOK_SECRET=
 # Optional: comma-separated RSS/Atom feed URLs (overrides defaults in src/services/feeds.ts)
 FEED_URLS=
+# Optional: poll interval in minutes for FEED_URLS feeds (default 5; per-feed
+# intervals for the built-in feeds live in src/services/feeds.ts)
+FEED_INTERVAL_MINUTES=
 # Optional: JSON from getMe (normally set as a var in wrangler.jsonc)
 BOT_INFO=
 # Optional: comma-separated Telegram user IDs allowed to use admin-only handlers

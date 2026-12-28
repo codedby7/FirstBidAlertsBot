@@ -27,11 +27,21 @@ const memoryUsers = new Map<number, UserRecord>();
 const memorySeen = new Set<string>();
 const memoryJobs = new Map<string, JobItem>();
 const memorySearches = new Map<string, string[]>();
+const memoryFeedStates = new Map<string, FeedState>();
+
+/** Per-feed fetch state: HTTP validators for conditional GET + poll timing. */
+export interface FeedState {
+  etag?: string;
+  lastModified?: string;
+  /** Epoch ms of the last poll attempt for this feed. */
+  lastPolledAt?: number;
+}
 
 const userKey = (userId: number) => `user:${userId}`;
 const seenKey = (key: string) => `seen:${key}`;
 const jobArchiveKey = (urlHash: string) => `job:${urlHash}`;
 const searchKey = (token: string) => `search:${token}`;
+const feedStateKey = (urlHash: string) => `feedstate:${urlHash}`;
 
 function blankUser(userId: number): UserRecord {
   const now = new Date().toISOString();
@@ -178,9 +188,29 @@ export function createStorage(env: CloudflareBindings) {
     return memorySearches.get(token) ?? null;
   }
 
+  async function getFeedState(urlHash: string): Promise<FeedState> {
+    if (kv) {
+      const raw = await kv.get(feedStateKey(urlHash));
+      if (raw) {
+        try {
+          return JSON.parse(raw) as FeedState;
+        } catch {
+          return {};
+        }
+      }
+      return {};
+    }
+    return memoryFeedStates.get(urlHash) ?? {};
+  }
+
+  async function saveFeedState(urlHash: string, state: FeedState): Promise<void> {
+    if (kv) await kv.put(feedStateKey(urlHash), JSON.stringify(state));
+    else memoryFeedStates.set(urlHash, state);
+  }
+
   return {
     getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers,
-    hasSeen, markSeen, saveJob, listJobs, saveSearch, getSearch,
+    hasSeen, markSeen, saveJob, listJobs, saveSearch, getSearch, getFeedState, saveFeedState,
   };
 }
 

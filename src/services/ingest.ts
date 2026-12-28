@@ -2,7 +2,12 @@ import { GrammyError } from "grammy";
 import { createBot } from "../bot";
 import { jobAlertKeyboard } from "../bot/keyboards/main";
 import { formatJobAlert } from "../utils/formatter";
-import { fetchFeed, getFeeds, type JobItem } from "./feeds";
+import {
+  DEFAULT_FEED_INTERVAL_MINUTES,
+  fetchFeedWithState,
+  getFeeds,
+  type JobItem,
+} from "./feeds";
 import { findMatch, jobKey, jobStatus, sha256Hex } from "./matcher";
 import { createStorage } from "./storage";
 
@@ -85,22 +90,55 @@ export interface PollStats {
   sent: number;
   duplicates: number;
   feedErrors: number;
+  /** Feeds skipped because their poll interval had not elapsed. */
+  skippedInterval: number;
+  /** Feeds answered 304 to the conditional request (unchanged). */
+  notModified: number;
 }
 
 export async function pollFeeds(env: CloudflareBindings): Promise<PollStats> {
-  const stats: PollStats = { feeds: 0, items: 0, matched: 0, sent: 0, duplicates: 0, feedErrors: 0 };
+  const storage = createStorage(env);
+  const stats: PollStats = {
+    feeds: 0, items: 0, matched: 0, sent: 0, duplicates: 0,
+    feedErrors: 0, skippedInterval: 0, notModified: 0,
+  };
+  const now = Date.now();
   for (const feed of getFeeds(env)) {
     stats.feeds++;
-    let jobs: JobItem[];
-    try {
-      jobs = await fetchFeed(feed);
-    } catch (err) {
-      // Dead/slow feed: log and continue with the rest.
-      stats.feedErrors++;
-      console.error(`Feed ${feed.url} failed:`, err instanceof Error ? err.message : err);
+    const urlHash = await sha256Hex(feed.url);
+    const state = await storage.getFeedState(urlHash);
+
+    // Per-feed interval gate: don't fetch more often than the feed's schedule.
+    const intervalMs = (feed.intervalMinutes ?? DEFAULT_FEED_INTERVAL_MINUTES) * 60_000;
+    if (state.lastPolledAt && now - state.lastPolledAt < intervalMs) {
+      stats.skippedInterval++;
       continue;
     }
-    for (const job of jobs) {
+
+    let result: Awaited<ReturnType<typeof fetchFeedWithState>>;
+    try {
+      result = await fetchFeedWithState(feed, state);
+    } catch (err) {
+      // Dead/slow feed: log, stamp the attempt (so it isn't retried every
+      // cron tick), and continue with the rest.
+      stats.feedErrors++;
+      console.error(`Feed ${feed.url} failed:`, err instanceof Error ? err.message : err);
+      await storage.saveFeedState(urlHash, { ...state, lastPolledAt: now }).catch(() => {});
+      continue;
+    }
+
+    await storage.saveFeedState(urlHash, {
+      etag: result.etag ?? state.etag,
+      lastModified: result.lastModified ?? state.lastModified,
+      lastPolledAt: now,
+    });
+
+    if (result.notModified) {
+      stats.notModified++;
+      continue;
+    }
+
+    for (const job of result.jobs) {
       stats.items++;
       try {
         const r = await processJob(env, job);
