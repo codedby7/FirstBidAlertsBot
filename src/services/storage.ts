@@ -1,11 +1,12 @@
 import {
   FORCE_FETCH_USER_COOLDOWN_SECONDS,
   JOB_ARCHIVE_TTL_SECONDS,
+  JOB_RETENTION_DAYS,
   MAX_KEYWORDS,
   SEARCH_TOKEN_TTL_SECONDS,
   SEEN_TTL_SECONDS,
 } from "../utils/constants";
-import { normalizeKeyword, sha256Hex } from "./matcher";
+import { canonicalizeUrl, normalizeKeyword, parseJobDate, sha256Hex } from "./matcher";
 import type { JobItem } from "./feeds";
 
 // Framework-agnostic storage (no grammY/Hono imports).
@@ -29,6 +30,8 @@ export type AddKeywordResult =
 
 const memoryStore = new Map<string, { value: string; expiresAt: number | null }>();
 const memoryUsers = new Map<number, UserRecord>();
+const memoryJobs = new Map<string, JobItem>();
+const memoryDeliveries = new Set<string>(); // `${userId}:${urlHash}`
 
 export interface StoreWrite {
   key: string;
@@ -114,14 +117,16 @@ export function createStorage(env: CloudflareBindings) {
 
   /**
    * Write many keys in bulk: on D1 this uses db.batch() (one round-trip per
-   * chunk of 100 statements, atomically) instead of one INSERT per key —
+   * chunk of 25 statements, atomically) instead of one INSERT per key —
    * critical for staying within D1 free-tier write limits during feed polls.
+   * Chunk size stays small because multi-parameter statements (job upserts)
+   * can otherwise exceed SQLite's 999-variable limit.
    */
   async function batchWrite(writes: StoreWrite[]): Promise<void> {
     if (writes.length === 0) return;
     if (db) {
-      for (let i = 0; i < writes.length; i += 100) {
-        const chunk = writes.slice(i, i + 100);
+      for (let i = 0; i < writes.length; i += 25) {
+        const chunk = writes.slice(i, i + 25);
         const stmts = chunk.map((w) =>
           db
             .prepare(
@@ -482,7 +487,7 @@ export function createStorage(env: CloudflareBindings) {
 
   /**
    * Batched dedupe+archive write for a whole feedload: per job, its seen
-   * keys plus the archive row (+tags), flushed via db.batch() in chunks of 100.
+   * keys plus the archive row (+tags), flushed via db.batch() in chunks of 25.
    */
   async function writeSeenAndJobs(
     items: { seenKeys: string[]; urlHash: string; job: JobItem }[],
@@ -507,8 +512,8 @@ export function createStorage(env: CloudflareBindings) {
         );
         stmts.push(...(jobTagStmts(urlHash, job) as ReturnType<typeof jobUpsertStmt>[]));
       }
-      for (let i = 0; i < stmts.length; i += 100) {
-        await db.batch(stmts.slice(i, i + 100));
+      for (let i = 0; i < stmts.length; i += 25) {
+        await db.batch(stmts.slice(i, i + 25));
       }
       return;
     }
@@ -571,6 +576,123 @@ export function createStorage(env: CloudflareBindings) {
     return res.results.map((row) => rowToJob(row, tags.get(row.url_hash) ?? []));
   }
 
+  /** Which of these URL hashes already have a row in the jobs archive? */
+  async function findExistingJobHashes(urlHashes: string[]): Promise<Set<string>> {
+    const found = new Set<string>();
+    if (urlHashes.length === 0) return found;
+    if (db) {
+      for (let i = 0; i < urlHashes.length; i += 200) {
+        const chunk = [...new Set(urlHashes.slice(i, i + 200))];
+        const placeholders = chunk.map(() => "?").join(", ");
+        const res = await db
+          .prepare(`SELECT url_hash FROM jobs WHERE url_hash IN (${placeholders})`)
+          .bind(...chunk)
+          .all<{ url_hash: string }>();
+        for (const r of res.results) found.add(r.url_hash);
+      }
+      return found;
+    }
+    for (const h of urlHashes) {
+      if (memoryJobs.has(h) || memoryStore.has(jobArchiveKey(h))) found.add(h);
+    }
+    return found;
+  }
+
+  /** Which of these jobs were already delivered to this user? */
+  async function filterDelivered(userId: number, urlHashes: string[]): Promise<Set<string>> {
+    const found = new Set<string>();
+    if (urlHashes.length === 0) return found;
+    if (db) {
+      for (let i = 0; i < urlHashes.length; i += 200) {
+        const chunk = [...new Set(urlHashes.slice(i, i + 200))];
+        const placeholders = chunk.map(() => "?").join(", ");
+        const res = await db
+          .prepare(`SELECT url_hash FROM deliveries WHERE user_id = ? AND url_hash IN (${placeholders})`)
+          .bind(userId, ...chunk)
+          .all<{ url_hash: string }>();
+        for (const r of res.results) found.add(r.url_hash);
+      }
+      return found;
+    }
+    for (const h of urlHashes) {
+      if (memoryDeliveries.has(`${userId}:${h}`)) found.add(h);
+    }
+    return found;
+  }
+
+  /** Record successful sends (batched; one deliveries row per user+job). */
+  async function recordDeliveries(entries: { userId: number; urlHash: string }[]): Promise<void> {
+    if (entries.length === 0) return;
+    if (db) {
+      const now = Date.now();
+      const unique = [...new Map(entries.map((e) => [`${e.userId}:${e.urlHash}`, e])).values()];
+      for (let i = 0; i < unique.length; i += 100) {
+        const chunk = unique.slice(i, i + 100);
+        await db.batch(
+          chunk.map((e) =>
+            db!
+              .prepare("INSERT OR IGNORE INTO deliveries (user_id, url_hash, sent_at) VALUES (?, ?, ?)")
+              .bind(e.userId, e.urlHash, now),
+          ),
+        );
+      }
+      return;
+    }
+    for (const e of entries) memoryDeliveries.add(`${e.userId}:${e.urlHash}`);
+  }
+
+  /** Retention: delete archived jobs older than JOB_RETENTION_DAYS (by listed date). */
+  async function pruneOldJobs(retentionDays = JOB_RETENTION_DAYS): Promise<number> {
+    const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+    const isOld = (createdAt?: string | null, publishedAt?: string | null) => {
+      const t = parseJobDate(createdAt ?? undefined) ?? parseJobDate(publishedAt ?? undefined);
+      return t !== null && t < cutoff;
+    };
+    if (db) {
+      const res = await db
+        .prepare("SELECT url_hash, created_at, published_at FROM jobs")
+        .all<{ url_hash: string; created_at: string | null; published_at: string | null }>();
+      const stale = res.results.filter((r) => isOld(r.created_at, r.published_at)).map((r) => r.url_hash);
+      for (let i = 0; i < stale.length; i += 100) {
+        const chunk = stale.slice(i, i + 100);
+        await db.batch(
+          chunk.flatMap((h) => [
+            db!.prepare("DELETE FROM job_tags WHERE url_hash = ?").bind(h),
+            db!.prepare("DELETE FROM deliveries WHERE url_hash = ?").bind(h),
+            db!.prepare("DELETE FROM jobs WHERE url_hash = ?").bind(h),
+          ]),
+        );
+      }
+      return stale.length;
+    }
+    let removed = 0;
+    for (const [key, hit] of [...memoryStore.entries()]) {
+      if (!key.startsWith("job:")) continue;
+      try {
+        const job = JSON.parse(hit.value) as JobItem;
+        if (isOld(job.publishedAt, job.publishedAt)) {
+          memoryStore.delete(key);
+          memoryJobs.delete(key.slice(4));
+          removed++;
+        }
+      } catch {
+        // skip corrupt record
+      }
+    }
+    for (const [hash, job] of [...memoryJobs.entries()]) {
+      if (!memoryStore.has(jobArchiveKey(hash)) && isOld(job.publishedAt, job.publishedAt)) {
+        memoryJobs.delete(hash);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  // Canonical URL hash helper for callers that need the jobs-table key.
+  async function urlHashOf(url: string): Promise<string> {
+    return sha256Hex(canonicalizeUrl(url));
+  }
+
   // ── Paginated search tokens ──────────────────────────────────────────────
 
   /**
@@ -615,6 +737,7 @@ export function createStorage(env: CloudflareBindings) {
     getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers, listMatchableUsers,
     hasSeen, markSeen, saveJob, listJobs, findJobsByKeywords, saveSearch, getSearch,
     getFeedState, saveFeedState, touchForceFetch, filterSeen, batchWrite, writeSeenAndJobs,
+    findExistingJobHashes, filterDelivered, recordDeliveries, pruneOldJobs, urlHashOf,
   };
 }
 

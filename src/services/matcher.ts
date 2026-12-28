@@ -86,9 +86,23 @@ export async function sha256Hex(input: string): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Dedupe key: hash of source + stable item id (falls back to URL). */
+/** Strip tracking parameters (utm_*) so the same job URL hashes identically. */
+export function canonicalizeUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    for (const key of [...u.searchParams.keys()]) {
+      if (key.toLowerCase().startsWith("utm_")) u.searchParams.delete(key);
+    }
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
+/** Dedupe key: hash of source + stable item id (falls back to canonical URL). */
 export async function jobKey(job: JobItem): Promise<string> {
-  const stable = job.id || job.url;
+  const raw = job.id || job.url;
+  const stable = raw === job.url ? canonicalizeUrl(raw) : raw;
   return sha256Hex(`${job.source}:${stable}`);
 }
 

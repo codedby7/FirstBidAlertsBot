@@ -11,3 +11,4 @@ export const SEARCH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 export const JOBS_PAGE_SIZE = 5;
 export const FORCE_FETCH_USER_COOLDOWN_SECONDS = 60 * 60; // per-user: 1/hour
 export const FORCE_FETCH_GLOBAL_GAP_SECONDS = 60; // global: same feed ≤1/min
+export const JOB_RETENTION_DAYS = 90; // prune archived jobs older than this

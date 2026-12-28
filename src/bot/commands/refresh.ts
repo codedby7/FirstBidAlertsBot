@@ -24,6 +24,7 @@ export async function refreshCommand(ctx: CommandContext<MyContext>): Promise<vo
     `• New matches sent: ${s.sent}`,
   ];
   if (s.feedErrors) lines.push(`• Feed errors: ${s.feedErrors}`);
+  if (s.pruned) lines.push(`• Pruned old jobs: ${s.pruned}`);
   lines.push("", "Use /found to browse everything found.");
   await ctx.reply(lines.join("\n"));
 }

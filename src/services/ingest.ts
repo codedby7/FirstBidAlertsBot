@@ -8,7 +8,7 @@ import {
   getFeeds,
   type JobItem,
 } from "./feeds";
-import { findMatch, jobKey, jobStatus, sha256Hex } from "./matcher";
+import { canonicalizeUrl, findMatch, jobKey, jobStatus, sha256Hex } from "./matcher";
 import { createStorage, FORCE_FETCH_USER_COOLDOWN_MS } from "./storage";
 import { FORCE_FETCH_GLOBAL_GAP_SECONDS } from "../utils/constants";
 
@@ -65,16 +65,19 @@ export async function processJobsBatch(
   // explicit id (id falls back to URL) or via another feed is still caught.
   const items = await Promise.all(
     jobs.map(async (job) => {
-      const urlHash = await sha256Hex(job.url);
+      const urlHash = await sha256Hex(canonicalizeUrl(job.url));
       const seenKeys = [...new Set([await jobKey(job), urlHash])];
       return { job, urlHash, seenKeys };
     }),
   );
 
   const seen = await storage.filterSeen(items.flatMap((i) => i.seenKeys));
+  // Defense in depth: seen_keys expire after 7 days, but a listing can stay
+  // in a feed much longer — an existing jobs row also counts as duplicate.
+  const existing = await storage.findExistingJobHashes(items.map((i) => i.urlHash));
   const fresh: typeof items = [];
   for (const item of items) {
-    if (item.seenKeys.some((k) => seen.has(k))) {
+    if (item.seenKeys.some((k) => seen.has(k)) || existing.has(item.urlHash)) {
       result.duplicates++;
     } else {
       // Also dedupe repeats within this same batch.
@@ -90,21 +93,45 @@ export async function processJobsBatch(
     .writeSeenAndJobs(fresh.map(({ seenKeys, urlHash, job }) => ({ seenKeys, urlHash, job })))
     .catch((err) => console.error("Failed batched write:", err instanceof Error ? err.message : err));
 
-  for (const { job } of fresh) {
-    // Finished listings are archived (above) but never alerted.
+  // Collect matched (job, user) pairs, excluding finished listings and
+  // anything already recorded in `deliveries` for that user.
+  interface Pair { job: JobItem; urlHash: string; userId: number; keyword: string }
+  const pairs: Pair[] = [];
+  for (const { job, urlHash } of fresh) {
     if (jobStatus(job) === "finished") continue;
     for (const user of users) {
       if (user.paused || user.keywords.length === 0) continue;
       const keyword = findMatch(job, user.keywords);
-      if (!keyword) continue;
-      result.matched++;
-      try {
-        await sendAlert(env, user.userId, job, keyword);
-        result.sent++;
-      } catch (err) {
-        console.error(`Failed to alert user ${user.userId}:`, err instanceof Error ? err.message : err);
-      }
+      if (keyword) pairs.push({ job, urlHash, userId: user.userId, keyword });
     }
+  }
+  const eligible: Pair[] = [];
+  const byUser = new Map<number, Pair[]>();
+  for (const p of pairs) {
+    const list = byUser.get(p.userId) ?? [];
+    list.push(p);
+    byUser.set(p.userId, list);
+  }
+  for (const [userId, userPairs] of byUser) {
+    const delivered = await storage.filterDelivered(userId, userPairs.map((p) => p.urlHash));
+    eligible.push(...userPairs.filter((p) => !delivered.has(p.urlHash)));
+  }
+  result.matched = eligible.length;
+
+  const successes: { userId: number; urlHash: string }[] = [];
+  for (const p of eligible) {
+    try {
+      await sendAlert(env, p.userId, p.job, p.keyword);
+      result.sent++;
+      successes.push({ userId: p.userId, urlHash: p.urlHash });
+    } catch (err) {
+      console.error(`Failed to alert user ${p.userId}:`, err instanceof Error ? err.message : err);
+    }
+  }
+  if (successes.length > 0) {
+    await storage.recordDeliveries(successes).catch((err) =>
+      console.error("Failed to record deliveries:", err instanceof Error ? err.message : err),
+    );
   }
   return result;
 }
@@ -130,6 +157,8 @@ export interface PollStats {
   notModified: number;
   /** Force-poll only: feeds skipped by the global 1-minute gap. */
   skippedGlobalGap: number;
+  /** Archived jobs pruned by the retention rule this run. */
+  pruned: number;
 }
 
 export async function pollFeeds(
@@ -140,9 +169,14 @@ export async function pollFeeds(
   const storage = createStorage(env);
   const stats: PollStats = {
     feeds: 0, items: 0, matched: 0, sent: 0, duplicates: 0,
-    feedErrors: 0, skippedInterval: 0, notModified: 0, skippedGlobalGap: 0,
+    feedErrors: 0, skippedInterval: 0, notModified: 0, skippedGlobalGap: 0, pruned: 0,
   };
   const now = Date.now();
+  // Retention: drop archived jobs past the retention window (once per poll).
+  stats.pruned = await storage.pruneOldJobs().catch((err) => {
+    console.error("Retention prune failed:", err instanceof Error ? err.message : err);
+    return 0;
+  });
   // Loaded once per poll run (was once per job); only active users with keywords.
   const users = await storage.listMatchableUsers().catch((err) => {
     console.error("Failed to list users:", err instanceof Error ? err.message : err);
