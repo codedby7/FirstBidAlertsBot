@@ -1,4 +1,4 @@
-// RSS/Atom feed config + a dependency-free parser (regex-based, Workers-safe).
+// Feed config + dependency-free parsers (RSS/Atom + JSON APIs), Workers-safe.
 
 export interface JobItem {
   id: string;
@@ -7,18 +7,63 @@ export interface JobItem {
   url: string;
   budget?: string;
   source: string;
+  /** Listed/posted date as provided by the feed (ISO string or epoch-as-string). */
   publishedAt?: string;
+  /** Application deadline/expiry if the feed provides one — drives running/finished status. */
+  expiresAt?: string;
+  company?: string;
+  location?: string;
 }
+
+export type FeedFormat =
+  | "rss"
+  | "remoteok"
+  | "remotive"
+  | "jobicy"
+  | "workingnomads"
+  | "himalayas"
+  | "hn";
 
 export interface FeedConfig {
   name: string;
   url: string;
+  format?: FeedFormat;
 }
 
 export const DEFAULT_FEEDS: FeedConfig[] = [
-  { name: "We Work Remotely", url: "https://wewrkremotely.com/categories/remote-programming-jobs.rss" },
-  { name: "RemoteOK", url: "https://remoteok.com/rss" },
+  // Direct freelance & gig boards
+  { name: "Freelancer.com", url: "https://www.freelancer.com/rss.xml", format: "rss" },
+  { name: "Authentic Jobs", url: "https://authenticjobs.com/feed/", format: "rss" },
+  { name: "ProBlogger", url: "https://problogger.com/jobs/feed/", format: "rss" },
+  // Remote dev / automation / tech boards
+  { name: "We Work Remotely", url: "https://weworkremotely.com/remote-jobs.rss", format: "rss" },
+  { name: "We Work Remotely · Programming", url: "https://weworkremotely.com/categories/remote-programming-jobs.rss", format: "rss" },
+  { name: "We Work Remotely · Design", url: "https://weworkremotely.com/categories/remote-design-jobs.rss", format: "rss" },
+  { name: "We Work Remotely · DevOps", url: "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss", format: "rss" },
+  { name: "Remote OK", url: "https://remoteok.com/api", format: "remoteok" },
+  { name: "Remotive", url: "https://remotive.com/api/remote-jobs", format: "remotive" },
+  { name: "Jobicy", url: "https://jobicy.com/api/v2/remote-jobs", format: "jobicy" },
+  { name: "Working Nomads", url: "https://www.workingnomads.com/api/exposed_jobs/", format: "workingnomads" },
+  // Startup & community hiring
+  {
+    name: "Hacker News · Who is hiring",
+    url: "https://hn.algolia.com/api/v1/search_by_date?tags=comment,ask_hn&query=freelance",
+    format: "hn",
+  },
+  { name: "Himalayas", url: "https://himalayas.app/jobs/api", format: "himalayas" },
 ];
+
+/** Infer the parser from the URL (used for FEED_URLS overrides). */
+export function formatForUrl(url: string): FeedFormat {
+  const u = url.toLowerCase();
+  if (u.includes("remoteok.com/api")) return "remoteok";
+  if (u.includes("remotive.com/api")) return "remotive";
+  if (u.includes("jobicy.com/api")) return "jobicy";
+  if (u.includes("workingnomads.com/api")) return "workingnomads";
+  if (u.includes("himalayas.app/jobs/api")) return "himalayas";
+  if (u.includes("hn.algolia.com")) return "hn";
+  return "rss";
+}
 
 /** FEED_URLS env (comma-separated URLs) overrides the defaults. */
 export function getFeeds(env: CloudflareBindings): FeedConfig[] {
@@ -29,15 +74,19 @@ export function getFeeds(env: CloudflareBindings): FeedConfig[] {
       .map((u) => u.trim())
       .filter(Boolean)
       .map((url) => {
+        let name = url;
         try {
-          return { name: new URL(url).hostname, url };
+          name = new URL(url).hostname;
         } catch {
-          return { name: url, url };
+          // keep raw string as name
         }
+        return { name, url, format: formatForUrl(url) };
       });
   }
   return DEFAULT_FEEDS;
 }
+
+// ── RSS/Atom parsing ────────────────────────────────────────────────────────
 
 function decodeEntities(text: string): string {
   return text
@@ -52,7 +101,9 @@ function decodeEntities(text: string): string {
 }
 
 function stripTags(html: string): string {
-  return decodeEntities(html.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+  // Unwrap CDATA first — otherwise `<![CDATA[...]]>` looks like a tag and is removed.
+  const noCdata = html.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  return decodeEntities(noCdata.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
 }
 
 function tag(block: string, names: string[]): string {
@@ -89,16 +140,161 @@ export function parseFeed(xml: string, source: string): JobItem[] {
     );
     const id = stripTags(tag(block, ["guid", "id"])) || url;
     const publishedAt = tag(block, ["pubDate", "published", "updated", "dc:date"]) || undefined;
-    items.push({ id, title, summary, url, source, publishedAt });
+    // Freelancer.com embeds e.g. "(Budget: $250 - $7,500 USD)" in the description.
+    const budgetMatch = summary.match(/budget:\s*\$?[\d,]+(?:\s*-\s*\$?[\d,]+)?(?:\s*(?:USD|EUR|GBP))?/i);
+    const budget = budgetMatch ? budgetMatch[0].replace(/^budget:\s*/i, "").trim() : undefined;
+    const expiresAt = tag(block, ["expiryDate", "validThrough", "deadline", "expires"]) || undefined;
+    const company = stripTags(tag(block, ["dc:creator", "author"])) || undefined;
+    items.push({ id, title, summary, url, budget, source, publishedAt, expiresAt, company });
   }
   return items;
 }
 
+// ── JSON API parsing ────────────────────────────────────────────────────────
+
+type Rec = Record<string, unknown>;
+
+const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
+
+/** Epoch seconds/ms or numeric string → ISO; already-ISO strings pass through. */
+function epochToIso(v: unknown): string | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  const n = typeof v === "number" ? v : /^\d+(\.\d+)?$/.test(str(v)) ? Number(v) : NaN;
+  if (!Number.isFinite(n)) return str(v) || undefined;
+  const ms = n < 1e12 ? n * 1000 : n; // seconds vs milliseconds
+  return new Date(ms).toISOString();
+}
+
+function salaryRange(min: unknown, max: unknown, currency = "", period = ""): string | undefined {
+  const lo = str(min);
+  const hi = str(max);
+  if (!lo && !hi) return undefined;
+  const cur = currency ? ` ${currency}` : "";
+  const per = period ? `/${period}` : "";
+  if (lo && hi && lo !== hi) return `${lo}–${hi}${cur}${per}`;
+  return `${lo || hi}${cur}${per}`;
+}
+
+/** Map raw API records to JobItems, dropping records without title+url. */
+function toJobs(
+  records: Rec[],
+  source: string,
+  map: (r: Rec) => Omit<JobItem, "source">,
+): JobItem[] {
+  const jobs: JobItem[] = [];
+  for (const r of records) {
+    const j = map(r);
+    if (j.title && j.url) jobs.push({ ...j, source });
+  }
+  return jobs;
+}
+
+export function parseRemoteOk(data: unknown, source: string): JobItem[] {
+  if (!Array.isArray(data)) return [];
+  // First element is a legal-notice object (no id/position) — filtered by toJobs.
+  return toJobs(data as Rec[], source, (r) => ({
+    id: str(r.id) || str(r.slug) || str(r.url),
+    title: str(r.position) || str(r.title),
+    summary: str(r.description),
+    url: str(r.url),
+    budget: salaryRange(r.salary_min, r.salary_max),
+    publishedAt: str(r.date) || undefined,
+    company: str(r.company) || undefined,
+    location: str(r.location) || undefined,
+  }));
+}
+
+export function parseRemotive(data: unknown, source: string): JobItem[] {
+  const jobs = (data as { jobs?: Rec[] })?.jobs;
+  if (!Array.isArray(jobs)) return [];
+  return toJobs(jobs, source, (r) => ({
+    id: str(r.id) || str(r.url),
+    title: str(r.title),
+    summary: str(r.description),
+    url: str(r.url),
+    budget: str(r.salary) || undefined,
+    publishedAt: str(r.publication_date) || undefined,
+    company: str(r.company_name) || undefined,
+    location: str(r.candidate_required_location) || undefined,
+  }));
+}
+
+export function parseJobicy(data: unknown, source: string): JobItem[] {
+  const jobs = (data as { jobs?: Rec[] })?.jobs;
+  if (!Array.isArray(jobs)) return [];
+  return toJobs(jobs, source, (r) => ({
+    id: str(r.id) || str(r.url),
+    title: str(r.jobTitle) || str(r.title),
+    summary: str(r.jobExcerpt) || str(r.jobDescription),
+    url: str(r.url),
+    budget: salaryRange(r.salaryMin, r.salaryMax, str(r.salaryCurrency), str(r.salaryPeriod)),
+    publishedAt: str(r.pubDate) || undefined,
+    expiresAt: str(r.expiryDate) || undefined,
+    company: str(r.companyName) || undefined,
+    location: str(r.jobGeo) || undefined,
+  }));
+}
+
+export function parseWorkingNomads(data: unknown, source: string): JobItem[] {
+  if (!Array.isArray(data)) return [];
+  return toJobs(data as Rec[], source, (r) => ({
+    id: str(r.id) || str(r.url),
+    title: str(r.title),
+    summary: str(r.description),
+    url: str(r.url),
+    publishedAt: str(r.pub_date) || undefined,
+    company: str(r.company_name) || undefined,
+    location: str(r.location) || undefined,
+  }));
+}
+
+export function parseHimalayas(data: unknown, source: string): JobItem[] {
+  const jobs = (data as { jobs?: Rec[] })?.jobs;
+  if (!Array.isArray(jobs)) return [];
+  return toJobs(jobs, source, (r) => ({
+    id: str(r.id) || str(r.guid) || str(r.applicationLink) || str(r.url),
+    title: str(r.title),
+    summary: str(r.excerpt) || str(r.description),
+    url: str(r.applicationLink) || str(r.url),
+    budget: salaryRange(r.minSalary, r.maxSalary, str(r.currency), str(r.salaryPeriod)),
+    // Himalayas uses epoch seconds for pubDate/expiryDate.
+    publishedAt: epochToIso(r.pubDate),
+    expiresAt: epochToIso(r.expiryDate),
+    company: str(r.companyName) || undefined,
+  }));
+}
+
+export function parseHnAlgolia(data: unknown, source: string): JobItem[] {
+  const hits = (data as { hits?: Rec[] })?.hits;
+  if (!Array.isArray(hits)) return [];
+  return toJobs(hits, source, (r) => {
+    const objectId = str(r.objectID);
+    return {
+      id: objectId,
+      title: str(r.story_title) || str(r.title) || "Hacker News — freelance mention",
+      summary: str(r.comment_text) || str(r.story_text),
+      url: str(r.story_url) || str(r.url) || `https://news.ycombinator.com/item?id=${objectId}`,
+      publishedAt: str(r.created_at) || undefined,
+    };
+  });
+}
+
+const JSON_PARSERS: Record<Exclude<FeedFormat, "rss">, (data: unknown, source: string) => JobItem[]> = {
+  remoteok: parseRemoteOk,
+  remotive: parseRemotive,
+  jobicy: parseJobicy,
+  workingnomads: parseWorkingNomads,
+  himalayas: parseHimalayas,
+  hn: parseHnAlgolia,
+};
+
 export async function fetchFeed(feed: FeedConfig): Promise<JobItem[]> {
+  const format = feed.format ?? formatForUrl(feed.url);
   const res = await fetch(feed.url, {
     headers: { "user-agent": "FirstBidAlertsBot/1.0 (Cloudflare Workers)" },
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return parseFeed(await res.text(), feed.name);
+  if (format === "rss") return parseFeed(await res.text(), feed.name);
+  return JSON_PARSERS[format](await res.json(), feed.name);
 }

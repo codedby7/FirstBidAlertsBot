@@ -8,7 +8,12 @@ webhook, then alerts users whose keywords match. Deduplication via KV
 ## Commands
 
 `/start` `/watch <keyword>` `/unwatch <keyword>` `/list` `/pause` `/resume`
-`/test` (sample alert preview) `/help` — max 10 keywords per user.
+`/test` (sample alert preview) `/found [running|finished]` (browse jobs
+already listed, paginated) `/help` — max 10 keywords per user. When `/watch`
+adds a keyword, already-found matching jobs are offered for browsing.
+Listings with a past deadline are archived as *finished* and never alerted;
+alerts/pages show listed date, budget, company/location, and status when
+the feed provides them.
 
 ## Setup
 
@@ -51,8 +56,11 @@ curl -X POST https://<your-worker>.workers.dev/webhook/job \
 
 ## Notes
 
-- Feeds: defaults in `src/services/feeds.ts`; override with a comma-separated
-  `FEED_URLS` var/secret.
+- Feeds (`src/services/feeds.ts`): Freelancer.com, Authentic Jobs, ProBlogger,
+  We Work Remotely (all/programming/design/devops), Remote OK, Remotive,
+  Jobicy, Working Nomads, Himalayas APIs, and Hacker News “Who is hiring”
+  (Algolia). Override with a comma-separated `FEED_URLS` var/secret — the
+  parser (RSS or JSON API) is inferred from each URL.
 - Storage: KV binding `KV` (`user:{id}` records, `seen:{hash}` dedupe keys).
   Without KV configured, an in-memory fallback keeps local dev working.
 - Cron: `*/5 * * * *` in `wrangler.jsonc` → `scheduled` in `src/index.ts`.

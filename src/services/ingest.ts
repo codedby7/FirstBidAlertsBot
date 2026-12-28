@@ -3,7 +3,7 @@ import { createBot } from "../bot";
 import { jobAlertKeyboard } from "../bot/keyboards/main";
 import { formatJobAlert } from "../utils/formatter";
 import { fetchFeed, getFeeds, type JobItem } from "./feeds";
-import { findMatch, jobKey, sha256Hex } from "./matcher";
+import { findMatch, jobKey, jobStatus, sha256Hex } from "./matcher";
 import { createStorage } from "./storage";
 
 export interface ProcessResult {
@@ -50,6 +50,15 @@ export async function processJob(env: CloudflareBindings, job: JobItem): Promise
   }
   // Mark before matching so concurrent runs can't double-send.
   for (const key of keys) await storage.markSeen(key);
+
+  // Archive for later (/watch "already found" + /found browsing), then skip
+  // alerts for finished listings — they're kept in the archive only.
+  await storage.saveJob(await sha256Hex(job.url), job).catch((err) =>
+    console.error("Failed to archive job:", err instanceof Error ? err.message : err),
+  );
+  if (jobStatus(job) === "finished") {
+    return { duplicate: false, matched: 0, sent: 0 };
+  }
 
   const users = await storage.listUsers();
   let matched = 0;

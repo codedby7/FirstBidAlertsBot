@@ -1,5 +1,11 @@
-import { MAX_KEYWORDS, SEEN_TTL_SECONDS } from "../utils/constants";
-import { normalizeKeyword } from "./matcher";
+import {
+  JOB_ARCHIVE_TTL_SECONDS,
+  MAX_KEYWORDS,
+  SEARCH_TOKEN_TTL_SECONDS,
+  SEEN_TTL_SECONDS,
+} from "../utils/constants";
+import { normalizeKeyword, sha256Hex } from "./matcher";
+import type { JobItem } from "./feeds";
 
 // Framework-agnostic storage (no grammY/Hono imports).
 // Uses the KV binding when configured; falls back to an in-isolate in-memory
@@ -19,9 +25,13 @@ export type AddKeywordResult =
 
 const memoryUsers = new Map<number, UserRecord>();
 const memorySeen = new Set<string>();
+const memoryJobs = new Map<string, JobItem>();
+const memorySearches = new Map<string, string[]>();
 
 const userKey = (userId: number) => `user:${userId}`;
 const seenKey = (key: string) => `seen:${key}`;
+const jobArchiveKey = (urlHash: string) => `job:${urlHash}`;
+const searchKey = (token: string) => `search:${token}`;
 
 function blankUser(userId: number): UserRecord {
   const now = new Date().toISOString();
@@ -115,7 +125,63 @@ export function createStorage(env: CloudflareBindings) {
     else memorySeen.add(key);
   }
 
-  return { getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers, hasSeen, markSeen };
+  /** Archive a seen job so /watch & /found can surface it later (30-day TTL). */
+  async function saveJob(urlHash: string, job: JobItem): Promise<void> {
+    if (kv) await kv.put(jobArchiveKey(urlHash), JSON.stringify(job), { expirationTtl: JOB_ARCHIVE_TTL_SECONDS });
+    else memoryJobs.set(urlHash, job);
+  }
+
+  async function listJobs(limit = 1000): Promise<JobItem[]> {
+    if (!kv) return [...memoryJobs.values()].slice(0, limit);
+    const jobs: JobItem[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await kv.list({ prefix: "job:", cursor });
+      for (const { name } of page.keys) {
+        if (jobs.length >= limit) return jobs;
+        const raw = await kv.get(name);
+        if (raw) {
+          try {
+            jobs.push(JSON.parse(raw) as JobItem);
+          } catch {
+            // skip corrupt record
+          }
+        }
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    return jobs;
+  }
+
+  /**
+   * Short token (for callback_data, ≤64 bytes) remembering which keywords a
+   * paginated job search covers. Expires after 1 hour.
+   */
+  async function saveSearch(userId: number, keywords: string[]): Promise<string> {
+    const token = (await sha256Hex(`${userId}:${keywords.join(",")}:${Date.now()}`)).slice(0, 16);
+    const value = JSON.stringify(keywords);
+    if (kv) await kv.put(searchKey(token), value, { expirationTtl: SEARCH_TOKEN_TTL_SECONDS });
+    else memorySearches.set(token, keywords);
+    return token;
+  }
+
+  async function getSearch(token: string): Promise<string[] | null> {
+    if (kv) {
+      const raw = await kv.get(searchKey(token));
+      if (!raw) return null;
+      try {
+        return JSON.parse(raw) as string[];
+      } catch {
+        return null;
+      }
+    }
+    return memorySearches.get(token) ?? null;
+  }
+
+  return {
+    getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers,
+    hasSeen, markSeen, saveJob, listJobs, saveSearch, getSearch,
+  };
 }
 
 export type Storage = ReturnType<typeof createStorage>;

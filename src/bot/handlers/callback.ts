@@ -4,6 +4,10 @@ import { mainKeyboard, backKeyboard } from "../keyboards/main";
 import { HELP_TEXT, SERVICE_NAME, MAX_KEYWORDS } from "../../utils/constants";
 import { formatUserList, escapeHtml } from "../../utils/formatter";
 import { createStorage } from "../../services/storage";
+import { renderJobsPage } from "../jobs";
+import type { JobStatusFilter } from "../../services/matcher";
+
+const FILTER_FROM_CODE: Record<string, JobStatusFilter> = { a: "all", r: "running", f: "finished" };
 
 export function registerCallbackHandlers(bot: Bot<MyContext>): void {
   bot.on("callback_query:data", async (ctx) => {
@@ -43,6 +47,35 @@ export function registerCallbackHandlers(bot: Bot<MyContext>): void {
         parse_mode: "HTML",
         reply_markup: mainKeyboard(),
       }).catch(() => {});
+    } else if (data.startsWith("jobs:")) {
+      const [, pageStr, token, code] = data.split(":");
+      const filter = FILTER_FROM_CODE[code] ?? "all";
+      const keywords = await storage.getSearch(token);
+      if (!keywords) {
+        await ctx.reply("This search expired — run /found to browse again.");
+      } else {
+        const p = await renderJobsPage(ctx.env, token, keywords, filter, Number.parseInt(pageStr, 10) || 0);
+        try {
+          await ctx.editMessageText(p.text, { parse_mode: "HTML", reply_markup: p.replyMarkup });
+        } catch {
+          await ctx.reply(p.text, { parse_mode: "HTML", reply_markup: p.replyMarkup }).catch(() => {});
+        }
+      }
+    } else if (data.startsWith("jobsf:")) {
+      const [, token, code] = data.split(":");
+      const current = FILTER_FROM_CODE[code] ?? "all";
+      const next: JobStatusFilter = current === "all" ? "running" : current === "running" ? "finished" : "all";
+      const keywords = await storage.getSearch(token);
+      if (!keywords) {
+        await ctx.reply("This search expired — run /found to browse again.");
+      } else {
+        const p = await renderJobsPage(ctx.env, token, keywords, next, 0);
+        try {
+          await ctx.editMessageText(p.text, { parse_mode: "HTML", reply_markup: p.replyMarkup });
+        } catch {
+          await ctx.reply(p.text, { parse_mode: "HTML", reply_markup: p.replyMarkup }).catch(() => {});
+        }
+      }
     } else if (data === "alerts:pause") {
       await storage.setPaused(userId, true);
       await ctx.answerCallbackQuery({ text: "⏸ Alerts paused" }).catch(() => {});

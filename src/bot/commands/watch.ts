@@ -3,6 +3,8 @@ import type { MyContext } from "../context";
 import { createStorage } from "../../services/storage";
 import { MAX_KEYWORDS } from "../../utils/constants";
 import { escapeHtml } from "../../utils/formatter";
+import { searchJobs } from "../../services/matcher";
+import { foundJobsKeyboard } from "../keyboards/main";
 
 export async function watchCommand(ctx: CommandContext<MyContext>): Promise<void> {
   if (!ctx.from) return;
@@ -16,9 +18,19 @@ export async function watchCommand(ctx: CommandContext<MyContext>): Promise<void
   const storage = createStorage(ctx.env);
   const result = await storage.addKeyword(ctx.from.id, raw);
   if (result.ok) {
+    const keyword = result.user.keywords[result.user.keywords.length - 1];
+    // Jobs already archived that match — offer to browse them (paginated).
+    const found = await searchJobs(storage, [keyword], "all").catch(() => []);
+    const token = found.length > 0 ? await storage.saveSearch(ctx.from.id, [keyword]) : null;
     await ctx.reply(
-      `✅ Watching <b>${escapeHtml(result.user.keywords[result.user.keywords.length - 1])}</b> (${result.user.keywords.length}/${MAX_KEYWORDS}).`,
-      { parse_mode: "HTML" },
+      `✅ Watching <b>${escapeHtml(keyword)}</b> (${result.user.keywords.length}/${MAX_KEYWORDS}).` +
+        (found.length > 0
+          ? `\n\nI already found <b>${found.length}</b> listed job${found.length === 1 ? "" : "s"} matching it — tap below to browse.`
+          : ""),
+      {
+        parse_mode: "HTML",
+        reply_markup: token ? foundJobsKeyboard(token, found.length) : undefined,
+      },
     );
     return;
   }

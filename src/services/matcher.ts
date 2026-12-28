@@ -1,4 +1,5 @@
 import type { JobItem } from "./feeds";
+import type { Storage } from "./storage";
 
 /** Lowercase + collapse whitespace. Keywords and job text are both normalized. */
 export function normalize(text: string): string {
@@ -36,4 +37,52 @@ export async function sha256Hex(input: string): Promise<string> {
 export async function jobKey(job: JobItem): Promise<string> {
   const stable = job.id || job.url;
   return sha256Hex(`${job.source}:${stable}`);
+}
+
+// ── Status (running / finished) derived from the feed's deadline ───────────
+
+export type JobStatus = "running" | "finished" | "unknown";
+export type JobStatusFilter = "all" | "running" | "finished";
+
+export function parseJobDate(value?: string): number | null {
+  if (!value) return null;
+  if (/^\d+(\.\d+)?$/.test(value)) {
+    const n = Number(value);
+    return n < 1e12 ? n * 1000 : n;
+  }
+  const t = Date.parse(value);
+  return Number.isNaN(t) ? null : t;
+}
+
+export function jobStatus(job: JobItem, now = Date.now()): JobStatus {
+  const expiry = parseJobDate(job.expiresAt);
+  if (expiry === null) return "unknown";
+  return expiry > now ? "running" : "finished";
+}
+
+export function matchesStatus(job: JobItem, filter: JobStatusFilter): boolean {
+  if (filter === "all") return true;
+  return jobStatus(job) === filter;
+}
+
+/**
+ * Search the job archive for items matching any keyword, optionally filtered
+ * by status. Sorted: running first, then unknown, then finished; newest first
+ * within each group (by listed date).
+ */
+export async function searchJobs(
+  storage: Storage,
+  keywords: string[],
+  filter: JobStatusFilter = "all",
+): Promise<JobItem[]> {
+  const jobs = await storage.listJobs();
+  const matched = jobs.filter(
+    (j) => keywords.some((k) => findMatch(j, [k])) && matchesStatus(j, filter),
+  );
+  const rank = { running: 0, unknown: 1, finished: 2 } as const;
+  return matched.sort((a, b) => {
+    const byStatus = rank[jobStatus(a)] - rank[jobStatus(b)];
+    if (byStatus !== 0) return byStatus;
+    return (parseJobDate(b.publishedAt) ?? 0) - (parseJobDate(a.publishedAt) ?? 0);
+  });
 }
