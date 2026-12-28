@@ -30,6 +30,12 @@ export type AddKeywordResult =
 const memoryStore = new Map<string, { value: string; expiresAt: number | null }>();
 const memoryUsers = new Map<number, UserRecord>();
 
+export interface StoreWrite {
+  key: string;
+  value: string;
+  ttlSeconds?: number;
+}
+
 /** Per-feed fetch state: HTTP validators + poll/force timing. */
 export interface FeedState {
   etag?: string;
@@ -106,6 +112,61 @@ export function createStorage(env: CloudflareBindings) {
       .slice(0, limit);
   }
 
+  /**
+   * Write many keys in bulk: on D1 this uses db.batch() (one round-trip per
+   * chunk of 100 statements, atomically) instead of one INSERT per key —
+   * critical for staying within D1 free-tier write limits during feed polls.
+   */
+  async function batchWrite(writes: StoreWrite[]): Promise<void> {
+    if (writes.length === 0) return;
+    if (db) {
+      for (let i = 0; i < writes.length; i += 100) {
+        const chunk = writes.slice(i, i + 100);
+        const stmts = chunk.map((w) =>
+          db
+            .prepare(
+              "INSERT INTO store (key, value, expires_at) VALUES (?, ?, ?) " +
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+            )
+            .bind(w.key, w.value, w.ttlSeconds ? Date.now() + w.ttlSeconds * 1000 : null),
+        );
+        await db.batch(stmts);
+      }
+      return;
+    }
+    for (const w of writes) {
+      memoryStore.set(w.key, {
+        value: w.value,
+        expiresAt: w.ttlSeconds ? Date.now() + w.ttlSeconds * 1000 : null,
+      });
+    }
+  }
+
+  /** Bulk dedupe check: which of these raw seen-keys already exist? One query per 200 keys. */
+  async function filterSeen(rawKeys: string[]): Promise<Set<string>> {
+    const found = new Set<string>();
+    if (rawKeys.length === 0) return found;
+    if (db) {
+      const now = Date.now();
+      for (let i = 0; i < rawKeys.length; i += 200) {
+        const chunk = [...new Set(rawKeys.slice(i, i + 200))];
+        const placeholders = chunk.map(() => "?").join(", ");
+        const res = await db
+          .prepare(`SELECT key FROM seen_keys WHERE key IN (${placeholders}) AND expires_at > ?`)
+          .bind(...chunk, now)
+          .all<{ key: string }>();
+        for (const row of res.results) found.add(row.key);
+      }
+      return found;
+    }
+    const now = Date.now();
+    for (const raw of rawKeys) {
+      const hit = memoryStore.get(seenKey(raw));
+      if (hit && (hit.expiresAt === null || hit.expiresAt > now)) found.add(raw);
+    }
+    return found;
+  }
+
   async function rawListValues(prefix: string, limit: number): Promise<string[]> {
     const keys = await rawListKeys(prefix, limit);
     const values: string[] = [];
@@ -116,39 +177,93 @@ export function createStorage(env: CloudflareBindings) {
     return values;
   }
 
-  // ── Users ────────────────────────────────────────────────────────────────
+  // ── Users (normalized tables: users + user_keywords) ─────────────────────
+
+  interface UserRow {
+    user_id: number;
+    paused: number;
+    last_force_fetch_at: number | null;
+    created_at: string;
+    updated_at: string;
+  }
+
+  function rowToUser(row: UserRow, keywords: string[]): UserRecord {
+    return {
+      userId: row.user_id,
+      keywords,
+      paused: row.paused === 1,
+      lastForceFetchAt: row.last_force_fetch_at ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async function fetchKeywords(userId: number): Promise<string[]> {
+    const res = await db!
+      .prepare("SELECT keyword FROM user_keywords WHERE user_id = ? ORDER BY id")
+      .bind(userId)
+      .all<{ keyword: string }>();
+    return res.results.map((r) => r.keyword);
+  }
 
   async function getUser(userId: number): Promise<UserRecord> {
     if (db) {
-      const raw = await rawGet(userKey(userId));
-      if (raw) {
-        try {
-          return JSON.parse(raw) as UserRecord;
-        } catch {
-          return blankUser(userId);
-        }
-      }
-      return blankUser(userId);
+      const row = await db
+        .prepare("SELECT user_id, paused, last_force_fetch_at, created_at, updated_at FROM users WHERE user_id = ?")
+        .bind(userId)
+        .first<UserRow>();
+      if (!row) return blankUser(userId);
+      return rowToUser(row, await fetchKeywords(userId));
     }
     return memoryUsers.get(userId) ?? blankUser(userId);
   }
 
   async function saveUser(user: UserRecord): Promise<UserRecord> {
     const saved = { ...user, updatedAt: new Date().toISOString() };
-    if (db) await rawPut(userKey(user.userId), JSON.stringify(saved));
-    else memoryUsers.set(user.userId, saved);
+    if (db) {
+      // Atomic full replace: user row + its keyword rows in one batch.
+      const stmts = [
+        db
+          .prepare(
+            "INSERT INTO users (user_id, paused, last_force_fetch_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?) " +
+              "ON CONFLICT(user_id) DO UPDATE SET paused = excluded.paused, last_force_fetch_at = excluded.last_force_fetch_at, updated_at = excluded.updated_at",
+          )
+          .bind(saved.userId, saved.paused ? 1 : 0, saved.lastForceFetchAt ?? null, saved.createdAt, saved.updatedAt),
+        db.prepare("DELETE FROM user_keywords WHERE user_id = ?").bind(saved.userId),
+        ...saved.keywords.map((keyword) =>
+          db.prepare("INSERT OR IGNORE INTO user_keywords (user_id, keyword) VALUES (?, ?)").bind(saved.userId, keyword),
+        ),
+      ];
+      await db.batch(stmts);
+    } else memoryUsers.set(user.userId, saved);
     return saved;
   }
 
   async function ensureUser(userId: number): Promise<UserRecord> {
-    const existing = db ? await rawGet(userKey(userId)) : memoryUsers.get(userId);
-    if (existing) return getUser(userId);
+    if (db) {
+      const blank = blankUser(userId);
+      await db
+        .prepare("INSERT OR IGNORE INTO users (user_id, paused, last_force_fetch_at, created_at, updated_at) VALUES (?, 0, NULL, ?, ?)")
+        .bind(userId, blank.createdAt, blank.updatedAt)
+        .run();
+      return getUser(userId);
+    }
+    const existing = memoryUsers.get(userId);
+    if (existing) return existing;
     return saveUser(blankUser(userId));
   }
 
   /** Stamp the user's force-fetch time (after the per-user cooldown check). */
   async function touchForceFetch(userId: number): Promise<UserRecord> {
-    const user = await ensureUser(userId);
+    await ensureUser(userId);
+    if (db) {
+      await db
+        .prepare("UPDATE users SET last_force_fetch_at = ?, updated_at = ? WHERE user_id = ?")
+        .bind(Date.now(), new Date().toISOString(), userId)
+        .run();
+      return getUser(userId);
+    }
+    const user = memoryUsers.get(userId)!;
     user.lastForceFetchAt = Date.now();
     return saveUser(user);
   }
@@ -160,54 +275,263 @@ export function createStorage(env: CloudflareBindings) {
     if (keyword.length > 50) return { ok: false, reason: "too-long", user };
     if (user.keywords.includes(keyword)) return { ok: false, reason: "duplicate", user };
     if (user.keywords.length >= MAX_KEYWORDS) return { ok: false, reason: "limit", user };
+    if (db) {
+      // Atomic insert guarded by duplicate + limit checks in SQL itself.
+      const res = await db
+        .prepare(
+          "INSERT INTO user_keywords (user_id, keyword) SELECT ?, ? " +
+            "WHERE NOT EXISTS (SELECT 1 FROM user_keywords WHERE user_id = ? AND keyword = ?) " +
+            "AND (SELECT COUNT(*) FROM user_keywords WHERE user_id = ?) < ?",
+        )
+        .bind(userId, keyword, userId, keyword, userId, MAX_KEYWORDS)
+        .run();
+      const fresh = await getUser(userId);
+      if ((res.meta?.changes ?? 0) > 0) {
+        await db
+          .prepare("UPDATE users SET updated_at = ? WHERE user_id = ?")
+          .bind(new Date().toISOString(), userId)
+          .run();
+        return { ok: true, user: fresh };
+      }
+      return {
+        ok: false,
+        reason: fresh.keywords.includes(keyword) ? "duplicate" : "limit",
+        user: fresh,
+      };
+    }
     user.keywords.push(keyword);
     return { ok: true, user: await saveUser(user) };
   }
 
   async function removeKeyword(userId: number, raw: string): Promise<UserRecord> {
-    const user = await ensureUser(userId);
     const keyword = normalizeKeyword(raw);
+    await ensureUser(userId);
+    if (db) {
+      await db.batch([
+        db.prepare("DELETE FROM user_keywords WHERE user_id = ? AND keyword = ?").bind(userId, keyword),
+        db.prepare("UPDATE users SET updated_at = ? WHERE user_id = ?").bind(new Date().toISOString(), userId),
+      ]);
+      return getUser(userId);
+    }
+    const user = memoryUsers.get(userId)!;
     user.keywords = user.keywords.filter((k) => k !== keyword);
     return saveUser(user);
   }
 
   async function setPaused(userId: number, paused: boolean): Promise<UserRecord> {
-    const user = await ensureUser(userId);
+    await ensureUser(userId);
+    if (db) {
+      await db
+        .prepare("UPDATE users SET paused = ?, updated_at = ? WHERE user_id = ?")
+        .bind(paused ? 1 : 0, new Date().toISOString(), userId)
+        .run();
+      return getUser(userId);
+    }
+    const user = memoryUsers.get(userId)!;
     user.paused = paused;
     return saveUser(user);
   }
 
+  /** Assemble UserRecords from user rows + all their keyword rows (2 queries). */
+  async function assembleUsers(rows: UserRow[]): Promise<UserRecord[]> {
+    const kwRes = await db!
+      .prepare("SELECT user_id, keyword FROM user_keywords ORDER BY id")
+      .all<{ user_id: number; keyword: string }>();
+    const byUser = new Map<number, string[]>();
+    for (const r of kwRes.results) {
+      const list = byUser.get(r.user_id) ?? [];
+      list.push(r.keyword);
+      byUser.set(r.user_id, list);
+    }
+    return rows.map((row) => rowToUser(row, byUser.get(row.user_id) ?? []));
+  }
+
   async function listUsers(): Promise<UserRecord[]> {
     if (!db) return [...memoryUsers.values()];
-    const users: UserRecord[] = [];
-    for (const raw of await rawListValues("user:", 10_000)) {
-      try {
-        users.push(JSON.parse(raw) as UserRecord);
-      } catch {
-        // skip corrupt record
-      }
-    }
-    return users;
+    const res = await db
+      .prepare("SELECT user_id, paused, last_force_fetch_at, created_at, updated_at FROM users ORDER BY user_id")
+      .all<UserRow>();
+    return assembleUsers(res.results);
+  }
+
+  /** Active, non-paused users who actually have keywords — the poller's match set. */
+  async function listMatchableUsers(): Promise<UserRecord[]> {
+    if (!db) return [...memoryUsers.values()].filter((u) => !u.paused && u.keywords.length > 0);
+    const res = await db
+      .prepare(
+        "SELECT u.user_id, u.paused, u.last_force_fetch_at, u.created_at, u.updated_at FROM users u " +
+          "WHERE u.paused = 0 AND EXISTS (SELECT 1 FROM user_keywords k WHERE k.user_id = u.user_id) ORDER BY u.user_id",
+      )
+      .all<UserRow>();
+    return assembleUsers(res.results);
   }
 
   // ── Dedupe ───────────────────────────────────────────────────────────────
 
   async function hasSeen(key: string): Promise<boolean> {
+    if (db) {
+      const row = await db
+        .prepare("SELECT key FROM seen_keys WHERE key = ? AND expires_at > ?")
+        .bind(key, Date.now())
+        .first<{ key: string }>();
+      return row !== null;
+    }
     return (await rawGet(seenKey(key))) !== null;
   }
 
   async function markSeen(key: string): Promise<void> {
+    if (db) {
+      await db
+        .prepare(
+          "INSERT INTO seen_keys (key, expires_at) VALUES (?, ?) " +
+            "ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at",
+        )
+        .bind(key, Date.now() + SEEN_TTL_SECONDS * 1000)
+        .run();
+      return;
+    }
     await rawPut(seenKey(key), "1", SEEN_TTL_SECONDS);
   }
 
   // ── Job archive ──────────────────────────────────────────────────────────
 
-  /** Archive a seen job so /watch & /found can surface it later (30-day TTL). */
+  interface JobRow {
+    url_hash: string;
+    source: string;
+    item_id: string;
+    title: string;
+    summary: string;
+    url: string;
+    budget: string | null;
+    category: string | null;
+    company: string | null;
+    location: string | null;
+    published_at: string | null;
+    expires_at: string | null;
+  }
+
+  const JOB_SELECT =
+    "SELECT url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at FROM jobs";
+
+  function rowToJob(row: JobRow, tags: string[]): JobItem {
+    return {
+      id: row.item_id,
+      title: row.title,
+      summary: row.summary,
+      url: row.url,
+      budget: row.budget ?? undefined,
+      source: row.source,
+      publishedAt: row.published_at ?? undefined,
+      expiresAt: row.expires_at ?? undefined,
+      company: row.company ?? undefined,
+      location: row.location ?? undefined,
+      category: row.category ?? undefined,
+      tags: tags.length ? tags : undefined,
+    };
+  }
+
+  async function fetchAllTags(): Promise<Map<string, string[]>> {
+    const res = await db!
+      .prepare("SELECT url_hash, tag FROM job_tags ORDER BY rowid")
+      .all<{ url_hash: string; tag: string }>();
+    const byHash = new Map<string, string[]>();
+    for (const r of res.results) {
+      const list = byHash.get(r.url_hash) ?? [];
+      list.push(r.tag);
+      byHash.set(r.url_hash, list);
+    }
+    return byHash;
+  }
+
+  function jobUpsertStmt(urlHash: string, job: JobItem) {
+    return db!
+      .prepare(
+        "INSERT INTO jobs (url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(url_hash) DO UPDATE SET source = excluded.source, item_id = excluded.item_id, " +
+          "title = excluded.title, summary = excluded.summary, url = excluded.url, budget = excluded.budget, " +
+          "category = excluded.category, company = excluded.company, location = excluded.location, " +
+          "published_at = excluded.published_at, expires_at = excluded.expires_at",
+      )
+      .bind(
+        urlHash, job.source, job.id, job.title, job.summary, job.url,
+        job.budget ?? null, job.category ?? null, job.company ?? null, job.location ?? null,
+        job.publishedAt ?? null, job.expiresAt ?? null,
+        job.publishedAt ?? new Date().toISOString(),
+      );
+  }
+
+  function jobTagStmts(urlHash: string, job: JobItem) {
+    return (job.tags ?? []).map((tag) =>
+      db!.prepare("INSERT OR IGNORE INTO job_tags (url_hash, tag) VALUES (?, ?)").bind(urlHash, tag),
+    );
+  }
+
+  /** Archive a seen job so /watch & /found can surface it later. */
   async function saveJob(urlHash: string, job: JobItem): Promise<void> {
+    if (db) {
+      await db.batch([
+        jobUpsertStmt(urlHash, job),
+        db.prepare("DELETE FROM job_tags WHERE url_hash = ?").bind(urlHash),
+        ...jobTagStmts(urlHash, job),
+      ]);
+      return;
+    }
     await rawPut(jobArchiveKey(urlHash), JSON.stringify(job), JOB_ARCHIVE_TTL_SECONDS);
   }
 
+  /**
+   * Batched dedupe+archive write for a whole feedload: per job, its seen
+   * keys plus the archive row (+tags), flushed via db.batch() in chunks of 100.
+   */
+  async function writeSeenAndJobs(
+    items: { seenKeys: string[]; urlHash: string; job: JobItem }[],
+  ): Promise<void> {
+    if (db) {
+      const seenExpiry = Date.now() + SEEN_TTL_SECONDS * 1000;
+      const stmts: ReturnType<typeof jobUpsertStmt>[] = [];
+      for (const { seenKeys, urlHash, job } of items) {
+        for (const k of seenKeys) {
+          stmts.push(
+            db
+              .prepare(
+                "INSERT INTO seen_keys (key, expires_at) VALUES (?, ?) " +
+                  "ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at",
+              )
+              .bind(k, seenExpiry) as ReturnType<typeof jobUpsertStmt>,
+          );
+        }
+        stmts.push(jobUpsertStmt(urlHash, job));
+        stmts.push(
+          db.prepare("DELETE FROM job_tags WHERE url_hash = ?").bind(urlHash) as ReturnType<typeof jobUpsertStmt>,
+        );
+        stmts.push(...(jobTagStmts(urlHash, job) as ReturnType<typeof jobUpsertStmt>[]));
+      }
+      for (let i = 0; i < stmts.length; i += 100) {
+        await db.batch(stmts.slice(i, i + 100));
+      }
+      return;
+    }
+    const writes: StoreWrite[] = [];
+    for (const { seenKeys, urlHash, job } of items) {
+      for (const k of seenKeys) {
+        writes.push({ key: seenKey(k), value: "1", ttlSeconds: SEEN_TTL_SECONDS });
+      }
+      writes.push({
+        key: jobArchiveKey(urlHash),
+        value: JSON.stringify(job),
+        ttlSeconds: JOB_ARCHIVE_TTL_SECONDS,
+      });
+    }
+    await batchWrite(writes);
+  }
+
   async function listJobs(limit = 1000): Promise<JobItem[]> {
+    if (db) {
+      const res = await db.prepare(`${JOB_SELECT} ORDER BY published_at DESC LIMIT ?`).bind(limit).all<JobRow>();
+      const tags = await fetchAllTags();
+      return res.results.map((row) => rowToJob(row, tags.get(row.url_hash) ?? []));
+    }
     const jobs: JobItem[] = [];
     for (const raw of await rawListValues("job:", limit)) {
       try {
@@ -217,6 +541,34 @@ export function createStorage(env: CloudflareBindings) {
       }
     }
     return jobs;
+  }
+
+  /**
+   * SQL pre-filter for keyword search: candidate jobs whose title, summary,
+   * category, or any tag matches (case-insensitive LIKE; multi-word keywords
+   * become %-separated patterns so they also match hyphenated tags). Exact
+   * tier/status filtering still happens in JS (matcher.searchJobs).
+   */
+  async function findJobsByKeywords(keywords: string[]): Promise<JobItem[]> {
+    if (!db) return listJobs(10_000);
+    const patterns = keywords
+      .map((k) => normalizeKeyword(k))
+      .filter(Boolean)
+      .map((k) => `%${k.split(" ").join("%")}%`);
+    if (patterns.length === 0) return [];
+    const conditions = patterns
+      .map(
+        () =>
+          "(lower(title) LIKE ? OR lower(summary) LIKE ? OR lower(COALESCE(category,'')) LIKE ? " +
+          "OR EXISTS (SELECT 1 FROM job_tags t WHERE t.url_hash = jobs.url_hash AND lower(t.tag) LIKE ?))",
+      )
+      .join(" OR ");
+    const res = await db
+      .prepare(`${JOB_SELECT} WHERE ${conditions} ORDER BY published_at DESC LIMIT 1000`)
+      .bind(...patterns.flatMap((p) => [p, p, p, p]))
+      .all<JobRow>();
+    const tags = await fetchAllTags();
+    return res.results.map((row) => rowToJob(row, tags.get(row.url_hash) ?? []));
   }
 
   // ── Paginated search tokens ──────────────────────────────────────────────
@@ -260,9 +612,9 @@ export function createStorage(env: CloudflareBindings) {
   }
 
   return {
-    getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers,
-    hasSeen, markSeen, saveJob, listJobs, saveSearch, getSearch,
-    getFeedState, saveFeedState, touchForceFetch,
+    getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers, listMatchableUsers,
+    hasSeen, markSeen, saveJob, listJobs, findJobsByKeywords, saveSearch, getSearch,
+    getFeedState, saveFeedState, touchForceFetch, filterSeen, batchWrite, writeSeenAndJobs,
   };
 }
 

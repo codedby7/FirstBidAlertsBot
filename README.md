@@ -68,8 +68,11 @@ curl -X POST https://<your-worker>.workers.dev/webhook/job \
   `intervalMinutes` poll schedule (5–60m; cron still fires every 5m), and
   feeds are fetched conditionally with stored ETag/`Last-Modified`
   validators (304 = unchanged, body skipped) where the server supports them.
-- Storage: D1 binding `DB`, generic `store` table (`migrations/`) holding
-  `user:{id}` records, `seen:{hash}` dedupe keys, the 30-day job archive,
-  search tokens, and per-feed fetch state. Without a DB binding, an
-  in-memory fallback keeps local dev/tests working.
+- Storage: D1 binding `DB` (`migrations/`), normalized SaaS schema — `users` +
+  `user_keywords` (per-field atomic updates, matchable-users query), `jobs` +
+  `job_tags` (archive with a SQL keyword pre-filter), and `seen_keys` (dedupe,
+  7-day TTL). Search tokens and per-feed fetch state live in the generic
+  `store` table. Feed ingestion writes in batches (`db.batch()`, bulk dedupe
+  query). Without a DB binding, an in-memory fallback keeps local dev/tests
+  working.
 - Cron: `*/5 * * * *` in `wrangler.jsonc` → `scheduled` in `src/index.ts`.

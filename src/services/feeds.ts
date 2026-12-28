@@ -13,6 +13,9 @@ export interface JobItem {
   expiresAt?: string;
   company?: string;
   location?: string;
+  /** Structured tags/skills/categories from the source, when available. */
+  tags?: string[];
+  category?: string;
 }
 
 export type FeedFormat =
@@ -152,7 +155,14 @@ export function parseFeed(xml: string, source: string): JobItem[] {
     const budget = budgetMatch ? budgetMatch[0].replace(/^budget:\s*/i, "").trim() : undefined;
     const expiresAt = tag(block, ["expiryDate", "validThrough", "deadline", "expires"]) || undefined;
     const company = stripTags(tag(block, ["dc:creator", "author"])) || undefined;
-    items.push({ id, title, summary, url, budget, source, publishedAt, expiresAt, company });
+    const categories = [...block.matchAll(/<category[^>]*>([\s\S]*?)<\/category>/gi)]
+      .map((m) => stripTags(m[1]))
+      .filter(Boolean);
+    items.push({
+      id, title, summary, url, budget, source, publishedAt, expiresAt, company,
+      tags: categories.length ? categories : undefined,
+      category: categories[0],
+    });
   }
   return items;
 }
@@ -162,6 +172,13 @@ export function parseFeed(xml: string, source: string): JobItem[] {
 type Rec = Record<string, unknown>;
 
 const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v).trim());
+
+/** Coerce an API field to a string list: arrays as-is, comma-strings split. */
+function stringList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map(str).filter(Boolean);
+  if (typeof v === "string" && v.trim()) return v.split(",").map((s) => s.trim()).filter(Boolean);
+  return [];
+}
 
 /** Epoch seconds/ms or numeric string → ISO; already-ISO strings pass through. */
 function epochToIso(v: unknown): string | undefined {
@@ -208,6 +225,7 @@ export function parseRemoteOk(data: unknown, source: string): JobItem[] {
     publishedAt: str(r.date) || undefined,
     company: str(r.company) || undefined,
     location: str(r.location) || undefined,
+    tags: stringList(r.tags).length ? stringList(r.tags) : undefined,
   }));
 }
 
@@ -223,6 +241,8 @@ export function parseRemotive(data: unknown, source: string): JobItem[] {
     publishedAt: str(r.publication_date) || undefined,
     company: str(r.company_name) || undefined,
     location: str(r.candidate_required_location) || undefined,
+    category: str(r.category) || undefined,
+    tags: stringList(r.tags).length ? stringList(r.tags) : undefined,
   }));
 }
 
@@ -239,6 +259,7 @@ export function parseJobicy(data: unknown, source: string): JobItem[] {
     expiresAt: str(r.expiryDate) || undefined,
     company: str(r.companyName) || undefined,
     location: str(r.jobGeo) || undefined,
+    category: stringList(r.jobIndustry).join(", ") || undefined,
   }));
 }
 
@@ -252,6 +273,8 @@ export function parseWorkingNomads(data: unknown, source: string): JobItem[] {
     publishedAt: str(r.pub_date) || undefined,
     company: str(r.company_name) || undefined,
     location: str(r.location) || undefined,
+    category: str(r.category_name) || undefined,
+    tags: stringList(r.tags).length ? stringList(r.tags) : undefined,
   }));
 }
 
@@ -268,6 +291,8 @@ export function parseHimalayas(data: unknown, source: string): JobItem[] {
     publishedAt: epochToIso(r.pubDate),
     expiresAt: epochToIso(r.expiryDate),
     company: str(r.companyName) || undefined,
+    category: stringList(r.parentCategories).join(", ") || undefined,
+    tags: stringList(r.categories).length ? stringList(r.categories) : undefined,
   }));
 }
 

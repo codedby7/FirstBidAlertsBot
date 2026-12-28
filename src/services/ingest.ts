@@ -39,49 +39,82 @@ async function sendAlert(env: CloudflareBindings, chatId: number, job: JobItem, 
   }
 }
 
+export interface BatchProcessResult {
+  duplicates: number;
+  matched: number;
+  sent: number;
+}
+
 /**
- * Dedupe → match against active users → send. A failing recipient (blocked
- * bot, rate-limit exhaustion, ...) never aborts the remaining sends.
+ * Batched dedupe → archive → match → send for a list of jobs (one feedload).
+ * Cost regardless of feed size: ONE bulk dedupe query (chunked at 200 keys),
+ * ONE batched write flush per 100 statements (D1 db.batch()), and the caller
+ * supplies the user list (loaded once per poll, not once per job).
+ * A failing recipient never aborts the remaining sends.
  */
-export async function processJob(env: CloudflareBindings, job: JobItem): Promise<ProcessResult> {
-  const storage = createStorage(env);
+export async function processJobsBatch(
+  env: CloudflareBindings,
+  storage: ReturnType<typeof createStorage>,
+  jobs: JobItem[],
+  users: Awaited<ReturnType<ReturnType<typeof createStorage>["listUsers"]>>,
+): Promise<BatchProcessResult> {
+  const result: BatchProcessResult = { duplicates: 0, matched: 0, sent: 0 };
+  if (jobs.length === 0) return result;
+
   // Dedupe on both source+id and raw URL, so a job re-sent without an
   // explicit id (id falls back to URL) or via another feed is still caught.
-  const keys = [...new Set([await jobKey(job), await sha256Hex(job.url)])];
-
-  for (const key of keys) {
-    if (await storage.hasSeen(key)) {
-      return { duplicate: true, matched: 0, sent: 0 };
-    }
-  }
-  // Mark before matching so concurrent runs can't double-send.
-  for (const key of keys) await storage.markSeen(key);
-
-  // Archive for later (/watch "already found" + /found browsing), then skip
-  // alerts for finished listings — they're kept in the archive only.
-  await storage.saveJob(await sha256Hex(job.url), job).catch((err) =>
-    console.error("Failed to archive job:", err instanceof Error ? err.message : err),
+  const items = await Promise.all(
+    jobs.map(async (job) => {
+      const urlHash = await sha256Hex(job.url);
+      const seenKeys = [...new Set([await jobKey(job), urlHash])];
+      return { job, urlHash, seenKeys };
+    }),
   );
-  if (jobStatus(job) === "finished") {
-    return { duplicate: false, matched: 0, sent: 0 };
-  }
 
-  const users = await storage.listUsers();
-  let matched = 0;
-  let sent = 0;
-  for (const user of users) {
-    if (user.paused || user.keywords.length === 0) continue;
-    const keyword = findMatch(job, user.keywords);
-    if (!keyword) continue;
-    matched++;
-    try {
-      await sendAlert(env, user.userId, job, keyword);
-      sent++;
-    } catch (err) {
-      console.error(`Failed to alert user ${user.userId}:`, err instanceof Error ? err.message : err);
+  const seen = await storage.filterSeen(items.flatMap((i) => i.seenKeys));
+  const fresh: typeof items = [];
+  for (const item of items) {
+    if (item.seenKeys.some((k) => seen.has(k))) {
+      result.duplicates++;
+    } else {
+      // Also dedupe repeats within this same batch.
+      for (const k of item.seenKeys) seen.add(k);
+      fresh.push(item);
     }
   }
-  return { duplicate: false, matched, sent };
+  if (fresh.length === 0) return result;
+
+  // Single batched write (seen keys + archive rows) before matching, so
+  // concurrent runs can't double-send.
+  await storage
+    .writeSeenAndJobs(fresh.map(({ seenKeys, urlHash, job }) => ({ seenKeys, urlHash, job })))
+    .catch((err) => console.error("Failed batched write:", err instanceof Error ? err.message : err));
+
+  for (const { job } of fresh) {
+    // Finished listings are archived (above) but never alerted.
+    if (jobStatus(job) === "finished") continue;
+    for (const user of users) {
+      if (user.paused || user.keywords.length === 0) continue;
+      const keyword = findMatch(job, user.keywords);
+      if (!keyword) continue;
+      result.matched++;
+      try {
+        await sendAlert(env, user.userId, job, keyword);
+        result.sent++;
+      } catch (err) {
+        console.error(`Failed to alert user ${user.userId}:`, err instanceof Error ? err.message : err);
+      }
+    }
+  }
+  return result;
+}
+
+/** Single-job convenience wrapper (webhook ingestion). Semantics unchanged. */
+export async function processJob(env: CloudflareBindings, job: JobItem): Promise<ProcessResult> {
+  const storage = createStorage(env);
+  const users = await storage.listMatchableUsers();
+  const r = await processJobsBatch(env, storage, [job], users);
+  return { duplicate: r.duplicates > 0, matched: r.matched, sent: r.sent };
 }
 
 export interface PollStats {
@@ -110,6 +143,11 @@ export async function pollFeeds(
     feedErrors: 0, skippedInterval: 0, notModified: 0, skippedGlobalGap: 0,
   };
   const now = Date.now();
+  // Loaded once per poll run (was once per job); only active users with keywords.
+  const users = await storage.listMatchableUsers().catch((err) => {
+    console.error("Failed to list users:", err instanceof Error ? err.message : err);
+    return [];
+  });
   for (const feed of getFeeds(env)) {
     stats.feeds++;
     const urlHash = await sha256Hex(feed.url);
@@ -164,16 +202,14 @@ export async function pollFeeds(
       continue;
     }
 
-    for (const job of result.jobs) {
-      stats.items++;
-      try {
-        const r = await processJob(env, job);
-        if (r.duplicate) stats.duplicates++;
-        stats.matched += r.matched;
-        stats.sent += r.sent;
-      } catch (err) {
-        console.error(`Failed to process job ${job.url}:`, err instanceof Error ? err.message : err);
-      }
+    stats.items += result.jobs.length;
+    try {
+      const r = await processJobsBatch(env, storage, result.jobs, users);
+      stats.duplicates += r.duplicates;
+      stats.matched += r.matched;
+      stats.sent += r.sent;
+    } catch (err) {
+      console.error(`Failed to process feed ${feed.name}:`, err instanceof Error ? err.message : err);
     }
   }
   return stats;

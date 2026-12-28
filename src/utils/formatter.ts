@@ -1,6 +1,6 @@
 import type { JobItem } from "../services/feeds";
 import type { UserRecord } from "../services/storage";
-import { jobStatus, parseJobDate, type JobStatusFilter } from "../services/matcher";
+import { jobStatus, normalize, parseJobDate, type JobStatusFilter } from "../services/matcher";
 import { JOBS_PAGE_SIZE } from "./constants";
 
 /** Escape text for Telegram HTML parse_mode. */
@@ -59,7 +59,11 @@ export function formatJobAlert(job: JobItem, matchedKeyword: string): string {
     `<b>${escapeHtml(job.title)}</b>`,
     `<i>Source: ${escapeHtml(job.source)} | Budget: ${budget}</i>`,
   ];
-  const who = [job.company, job.location].filter((x) => x?.trim()).map((x) => escapeHtml(x!.trim()));
+  const who = [
+    job.company?.trim() ? escapeHtml(job.company.trim()) : "",
+    job.category?.trim() ? `🗂 ${escapeHtml(job.category.trim())}` : "",
+    job.location?.trim() ? escapeHtml(job.location.trim()) : "",
+  ].filter(Boolean);
   if (who.length) lines.push(`<i>${who.join(" · ")}</i>`);
   const meta: string[] = [];
   const listed = formatListedDate(job.publishedAt);
@@ -100,6 +104,11 @@ export function formatJobsPage(opts: {
   jobs.forEach((job, i) => {
     const n = page * JOBS_PAGE_SIZE + i + 1;
     const meta: string[] = [`Source: ${escapeHtml(job.source)}`];
+    if (job.category?.trim()) meta.push(`Category: ${escapeHtml(job.category.trim())}`);
+    const matchedTags = (job.tags ?? []).filter((t) =>
+      keywords.some((k) => normalize(t.replace(/[-_]+/g, " ")).includes(normalize(k))),
+    );
+    if (matchedTags.length) meta.push(`🏷 ${escapeHtml(matchedTags.join(", "))}`);
     if (job.budget?.trim()) meta.push(`Budget: ${escapeHtml(job.budget.trim())}`);
     const listed = formatListedDate(job.publishedAt);
     if (listed) meta.push(`Listed ${listed}`);
