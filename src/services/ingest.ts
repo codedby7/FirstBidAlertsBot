@@ -47,9 +47,10 @@ export interface BatchProcessResult {
 
 /**
  * Batched dedupe → archive → match → send for a list of jobs (one feedload).
- * Cost regardless of feed size: ONE bulk dedupe query (chunked at 200 keys),
- * ONE batched write flush per 100 statements (D1 db.batch()), and the caller
- * supplies the user list (loaded once per poll, not once per job).
+ * Dedupe reads are bulk queries chunked at 90 keys (D1: ≤100 bound params
+ * per query); claim+archive+pending deliveries flush via D1 db.batch() in
+ * chunks of 25 statements. The caller supplies the user list (loaded once
+ * per poll, not once per job).
  * A failing recipient never aborts the remaining sends.
  */
 export async function processJobsBatch(
@@ -87,14 +88,8 @@ export async function processJobsBatch(
   }
   if (fresh.length === 0) return result;
 
-  // Single batched write (seen keys + archive rows) before matching, so
-  // concurrent runs can't double-send.
-  await storage
-    .writeSeenAndJobs(fresh.map(({ seenKeys, urlHash, job }) => ({ seenKeys, urlHash, job })))
-    .catch((err) => console.error("Failed batched write:", err instanceof Error ? err.message : err));
-
-  // Collect matched (job, user) pairs, excluding finished listings and
-  // anything already recorded in `deliveries` for that user.
+  // Compute matched pairs first (finished listings never alert), minus any
+  // already sent to that user.
   interface Pair { job: JobItem; urlHash: string; userId: number; keyword: string }
   const pairs: Pair[] = [];
   for (const { job, urlHash } of fresh) {
@@ -116,22 +111,43 @@ export async function processJobsBatch(
     const delivered = await storage.filterDelivered(userId, userPairs.map((p) => p.urlHash));
     eligible.push(...userPairs.filter((p) => !delivered.has(p.urlHash)));
   }
-  result.matched = eligible.length;
 
-  const successes: { userId: number; urlHash: string }[] = [];
+  // Atomic claim + persist in batched transactions: seen keys, job rows,
+  // tags, last_seen_at touches, and *pending* delivery rows for eligible
+  // pairs — all before any send. Under concurrency only one run claims a
+  // job; the other sees changes=0 and skips it. A crash after this point
+  // leaves pending rows that recoverPendingDeliveries() resends next poll.
+  const pairsByHash = new Map<string, { userId: number; keyword: string }[]>();
   for (const p of eligible) {
+    const list = pairsByHash.get(p.urlHash) ?? [];
+    list.push({ userId: p.userId, keyword: p.keyword });
+    pairsByHash.set(p.urlHash, list);
+  }
+  const claimed = await storage.claimAndPersist(
+    fresh.map(({ job, urlHash, seenKeys }) => ({
+      job,
+      urlHash,
+      seenKeys,
+      pairs: pairsByHash.get(urlHash) ?? [],
+    })),
+  );
+  result.duplicates += fresh.length - claimed.size;
+
+  const toSend = eligible.filter((p) => claimed.has(p.urlHash));
+  result.matched = toSend.length;
+  for (const p of toSend) {
     try {
       await sendAlert(env, p.userId, p.job, p.keyword);
       result.sent++;
-      successes.push({ userId: p.userId, urlHash: p.urlHash });
+      // Record immediately after each successful send (not after the loop),
+      // so a crash mid-loop loses at most the in-flight send.
+      await storage.markDeliverySent(p.userId, p.urlHash).catch((err) =>
+        console.error("Failed to mark delivery sent:", err instanceof Error ? err.message : err),
+      );
     } catch (err) {
       console.error(`Failed to alert user ${p.userId}:`, err instanceof Error ? err.message : err);
+      // Delivery stays 'pending' — recovered on a later poll.
     }
-  }
-  if (successes.length > 0) {
-    await storage.recordDeliveries(successes).catch((err) =>
-      console.error("Failed to record deliveries:", err instanceof Error ? err.message : err),
-    );
   }
   return result;
 }
@@ -159,6 +175,39 @@ export interface PollStats {
   skippedGlobalGap: number;
   /** Archived jobs pruned by the retention rule this run. */
   pruned: number;
+  /** Pending deliveries recovered (resent) from crashed earlier runs. */
+  recovered: number;
+}
+
+/**
+ * Resend deliveries left 'pending' by a crashed run. Jobs are loaded from
+ * the archive by url_hash; a pending row whose job no longer exists is
+ * cleared. Runs at the start of every poll.
+ */
+export async function recoverPendingDeliveries(
+  env: CloudflareBindings,
+  storage: ReturnType<typeof createStorage>,
+): Promise<number> {
+  const pending = await storage.getPendingDeliveries();
+  let recovered = 0;
+  for (const p of pending) {
+    const job = await storage.getJobByHash(p.urlHash);
+    if (!job) {
+      await storage.markDeliverySent(p.userId, p.urlHash).catch(() => {});
+      continue;
+    }
+    try {
+      await sendAlert(env, p.userId, job, p.keyword || "your keyword");
+      await storage.markDeliverySent(p.userId, p.urlHash);
+      recovered++;
+    } catch (err) {
+      console.error(
+        `Recovery send failed user ${p.userId} job ${p.urlHash}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+  return recovered;
 }
 
 export async function pollFeeds(
@@ -169,9 +218,14 @@ export async function pollFeeds(
   const storage = createStorage(env);
   const stats: PollStats = {
     feeds: 0, items: 0, matched: 0, sent: 0, duplicates: 0,
-    feedErrors: 0, skippedInterval: 0, notModified: 0, skippedGlobalGap: 0, pruned: 0,
+    feedErrors: 0, skippedInterval: 0, notModified: 0, skippedGlobalGap: 0, pruned: 0, recovered: 0,
   };
   const now = Date.now();
+  // Recover deliveries a crashed earlier run left pending (before pruning).
+  stats.recovered = await recoverPendingDeliveries(env, storage).catch((err) => {
+    console.error("Pending-delivery recovery failed:", err instanceof Error ? err.message : err);
+    return 0;
+  });
   // Retention: drop archived jobs past the retention window (once per poll).
   stats.pruned = await storage.pruneOldJobs().catch((err) => {
     console.error("Retention prune failed:", err instanceof Error ? err.message : err);
@@ -182,10 +236,15 @@ export async function pollFeeds(
     console.error("Failed to list users:", err instanceof Error ? err.message : err);
     return [];
   });
-  for (const feed of getFeeds(env)) {
+  const feedsList = getFeeds(env);
+  const feedHashes = await Promise.all(feedsList.map((f) => sha256Hex(f.url)));
+  const feedStates = await storage.getFeedStates(feedHashes);
+  const changedStates = new Map<string, { etag?: string; lastModified?: string; lastPolledAt?: number; lastForcedAt?: number }>();
+  for (let fi = 0; fi < feedsList.length; fi++) {
+    const feed = feedsList[fi];
     stats.feeds++;
-    const urlHash = await sha256Hex(feed.url);
-    const state = await storage.getFeedState(urlHash);
+    const urlHash = feedHashes[fi];
+    const state = feedStates.get(urlHash) ?? {};
 
     if (force) {
       // Global gap: the same feed can't be force-fetched by anyone more
@@ -214,17 +273,15 @@ export async function pollFeeds(
       // cron tick), and continue with the rest.
       stats.feedErrors++;
       console.error(`Feed ${feed.url} failed:`, err instanceof Error ? err.message : err);
-      await storage
-        .saveFeedState(urlHash, {
-          ...state,
-          lastPolledAt: now,
-          ...(force ? { lastForcedAt: now } : {}),
-        })
-        .catch(() => {});
+      changedStates.set(urlHash, {
+        ...state,
+        lastPolledAt: now,
+        ...(force ? { lastForcedAt: now } : {}),
+      });
       continue;
     }
 
-    await storage.saveFeedState(urlHash, {
+    changedStates.set(urlHash, {
       etag: result.etag ?? state.etag,
       lastModified: result.lastModified ?? state.lastModified,
       lastPolledAt: now,
@@ -245,6 +302,11 @@ export async function pollFeeds(
     } catch (err) {
       console.error(`Failed to process feed ${feed.name}:`, err instanceof Error ? err.message : err);
     }
+  }
+  if (changedStates.size > 0) {
+    await storage
+      .saveFeedStates([...changedStates].map(([urlHash, state]) => ({ urlHash, state })))
+      .catch((err) => console.error("Failed to save feed states:", err instanceof Error ? err.message : err));
   }
   return stats;
 }

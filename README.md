@@ -76,3 +76,9 @@ curl -X POST https://<your-worker>.workers.dev/webhook/job \
   query). Without a DB binding, an in-memory fallback keeps local dev/tests
   working.
 - Cron: `*/5 * * * *` in `wrangler.jsonc` → `scheduled` in `src/index.ts`.
+
+## Docs
+
+- [`docs/telegram-bot-production-tips.md`](docs/telegram-bot-production-tips.md) —
+  production Telegram-bot / Cloudflare Workers lessons (D1 schema design,
+  batching, dedupe, retention) learned building this bot.

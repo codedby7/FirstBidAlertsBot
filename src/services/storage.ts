@@ -31,7 +31,11 @@ export type AddKeywordResult =
 const memoryStore = new Map<string, { value: string; expiresAt: number | null }>();
 const memoryUsers = new Map<number, UserRecord>();
 const memoryJobs = new Map<string, JobItem>();
-const memoryDeliveries = new Set<string>(); // `${userId}:${urlHash}`
+const memoryDeliveries = new Set<string>(); // `${userId}:${urlHash}` (sent)
+const memoryPendingDeliveries = new Map<
+  string,
+  { userId: number; urlHash: string; keyword: string }
+>(); // `${userId}:${urlHash}` -> pending delivery
 
 export interface StoreWrite {
   key: string;
@@ -119,8 +123,8 @@ export function createStorage(env: CloudflareBindings) {
    * Write many keys in bulk: on D1 this uses db.batch() (one round-trip per
    * chunk of 25 statements, atomically) instead of one INSERT per key —
    * critical for staying within D1 free-tier write limits during feed polls.
-   * Chunk size stays small because multi-parameter statements (job upserts)
-   * can otherwise exceed SQLite's 999-variable limit.
+   * Each statement binds only a few parameters (D1 allows 100 bound
+   * parameters per query); IN-list reads are chunked at 90 keys for the same reason.
    */
   async function batchWrite(writes: StoreWrite[]): Promise<void> {
     if (writes.length === 0) return;
@@ -147,14 +151,14 @@ export function createStorage(env: CloudflareBindings) {
     }
   }
 
-  /** Bulk dedupe check: which of these raw seen-keys already exist? One query per 200 keys. */
+  /** Bulk dedupe check: which raw seen-keys exist? One query per ≤90 keys (D1 allows 100 bound params/query). */
   async function filterSeen(rawKeys: string[]): Promise<Set<string>> {
     const found = new Set<string>();
     if (rawKeys.length === 0) return found;
     if (db) {
       const now = Date.now();
-      for (let i = 0; i < rawKeys.length; i += 200) {
-        const chunk = [...new Set(rawKeys.slice(i, i + 200))];
+      for (let i = 0; i < rawKeys.length; i += 90) {
+        const chunk = [...new Set(rawKeys.slice(i, i + 90))];
         const placeholders = chunk.map(() => "?").join(", ");
         const res = await db
           .prepare(`SELECT key FROM seen_keys WHERE key IN (${placeholders}) AND expires_at > ?`)
@@ -413,10 +417,11 @@ export function createStorage(env: CloudflareBindings) {
     location: string | null;
     published_at: string | null;
     expires_at: string | null;
+    last_seen_at: number | null;
   }
 
   const JOB_SELECT =
-    "SELECT url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at FROM jobs";
+    "SELECT url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at, last_seen_at FROM jobs";
 
   function rowToJob(row: JobRow, tags: string[]): JobItem {
     return {
@@ -432,6 +437,7 @@ export function createStorage(env: CloudflareBindings) {
       location: row.location ?? undefined,
       category: row.category ?? undefined,
       tags: tags.length ? tags : undefined,
+      lastSeenAt: row.last_seen_at ?? undefined,
     };
   }
 
@@ -451,18 +457,18 @@ export function createStorage(env: CloudflareBindings) {
   function jobUpsertStmt(urlHash: string, job: JobItem) {
     return db!
       .prepare(
-        "INSERT INTO jobs (url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "INSERT INTO jobs (url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at, created_at, last_seen_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
           "ON CONFLICT(url_hash) DO UPDATE SET source = excluded.source, item_id = excluded.item_id, " +
           "title = excluded.title, summary = excluded.summary, url = excluded.url, budget = excluded.budget, " +
           "category = excluded.category, company = excluded.company, location = excluded.location, " +
-          "published_at = excluded.published_at, expires_at = excluded.expires_at",
+          "published_at = excluded.published_at, expires_at = excluded.expires_at, last_seen_at = excluded.last_seen_at",
       )
       .bind(
         urlHash, job.source, job.id, job.title, job.summary, job.url,
         job.budget ?? null, job.category ?? null, job.company ?? null, job.location ?? null,
         job.publishedAt ?? null, job.expiresAt ?? null,
-        job.publishedAt ?? new Date().toISOString(),
+        job.publishedAt ?? new Date().toISOString(), Date.now(),
       );
   }
 
@@ -531,6 +537,172 @@ export function createStorage(env: CloudflareBindings) {
     await batchWrite(writes);
   }
 
+  /**
+   * Atomic claim + persist for a feedload, in batched transactions:
+   * per job — seen_keys inserts, INSERT OR IGNORE into jobs (the claim;
+   * meta.changes = 1 only for the run that inserted the row), conditional
+   * tag replacement, last_seen_at touch, and pending-delivery inserts
+   * (only executed when this batch actually claimed the job, via the
+   * claim_token EXISTS guard). Returns the set of claimed urlHashes.
+   * Concurrent runs therefore cannot both claim and alert the same job.
+   */
+  async function claimAndPersist(
+    items: {
+      job: JobItem;
+      urlHash: string;
+      seenKeys: string[];
+      pairs: { userId: number; keyword: string }[];
+    }[],
+  ): Promise<Set<string>> {
+    const claimed = new Set<string>();
+    if (items.length === 0) return claimed;
+    const nowMs = Date.now();
+    const nowISO = new Date(nowMs).toISOString();
+    const seenExpiry = nowMs + SEEN_TTL_SECONDS * 1000;
+
+    if (!db) {
+      for (const { job, urlHash, seenKeys, pairs } of items) {
+        const seenHit = seenKeys.some((k) => {
+          const hit = memoryStore.get(seenKey(k));
+          return hit && (hit.expiresAt === null || hit.expiresAt > nowMs);
+        });
+        if (seenHit || memoryJobs.has(urlHash) || memoryStore.has(jobArchiveKey(urlHash))) {
+          const existing = memoryJobs.get(urlHash);
+          if (existing) existing.lastSeenAt = nowMs;
+          continue;
+        }
+        claimed.add(urlHash);
+        for (const k of seenKeys) memoryStore.set(seenKey(k), { value: "1", expiresAt: seenExpiry });
+        const stored = { ...job, lastSeenAt: nowMs };
+        memoryJobs.set(urlHash, stored);
+        memoryStore.set(jobArchiveKey(urlHash), { value: JSON.stringify(stored), expiresAt: nowMs + JOB_ARCHIVE_TTL_SECONDS * 1000 });
+        for (const p of pairs) {
+          memoryPendingDeliveries.set(`${p.userId}:${urlHash}`, { userId: p.userId, urlHash, keyword: p.keyword });
+        }
+      }
+      return claimed;
+    }
+
+    const token = crypto.randomUUID();
+    type Stmt = ReturnType<typeof jobUpsertStmt>;
+    let stmts: Stmt[] = [];
+    let jobStmtIdx = new Map<number, string>();
+    const flush = async () => {
+      if (stmts.length === 0) return;
+      const results = await db!.batch(stmts);
+      results.forEach((r, i) => {
+        const h = jobStmtIdx.get(i);
+        if (h && (r.meta?.changes ?? 0) > 0) claimed.add(h);
+      });
+      stmts = [];
+      jobStmtIdx = new Map();
+    };
+
+    for (const { job, urlHash, seenKeys, pairs } of items) {
+      const group: Stmt[] = [];
+      for (const k of seenKeys) {
+        group.push(
+          db!
+            .prepare(
+              "INSERT INTO seen_keys (key, expires_at) VALUES (?, ?) " +
+                "ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at WHERE seen_keys.expires_at < excluded.expires_at",
+            )
+            .bind(k, seenExpiry) as Stmt,
+        );
+      }
+      const jobStmtPos = group.length;
+      group.push(
+        db!
+          .prepare(
+            "INSERT OR IGNORE INTO jobs (url_hash, source, item_id, title, summary, url, budget, category, company, location, published_at, expires_at, created_at, last_seen_at, claim_token) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .bind(
+            urlHash, job.source, job.id, job.title, job.summary, job.url,
+            job.budget ?? null, job.category ?? null, job.company ?? null, job.location ?? null,
+            job.publishedAt ?? null, job.expiresAt ?? null, nowISO, nowMs, token,
+          ) as Stmt,
+      );
+      group.push(
+        db!
+          .prepare("DELETE FROM job_tags WHERE url_hash = ? AND EXISTS (SELECT 1 FROM jobs WHERE url_hash = ? AND claim_token = ?)")
+          .bind(urlHash, urlHash, token) as Stmt,
+      );
+      for (const tag of job.tags ?? []) {
+        group.push(
+          db!
+            .prepare(
+              "INSERT OR IGNORE INTO job_tags (url_hash, tag) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM jobs WHERE url_hash = ? AND claim_token = ?)",
+            )
+            .bind(urlHash, tag, urlHash, token) as Stmt,
+        );
+      }
+      group.push(
+        db!.prepare("UPDATE jobs SET last_seen_at = ? WHERE url_hash = ?").bind(nowMs, urlHash) as Stmt,
+      );
+      for (const p of pairs) {
+        group.push(
+          db!
+            .prepare(
+              "INSERT OR IGNORE INTO deliveries (user_id, url_hash, sent_at, status, keyword) " +
+                "SELECT ?, ?, ?, 'pending', ? WHERE EXISTS (SELECT 1 FROM jobs WHERE url_hash = ? AND claim_token = ?)",
+            )
+            .bind(p.userId, urlHash, nowMs, p.keyword, urlHash, token) as Stmt,
+        );
+      }
+      if (stmts.length > 0 && stmts.length + group.length > 25) await flush();
+      jobStmtIdx.set(stmts.length + jobStmtPos, urlHash);
+      stmts.push(...group);
+    }
+    await flush();
+    return claimed;
+  }
+
+  /** Pending deliveries left by a crashed/interrupted run (for recovery). */
+  async function getPendingDeliveries(): Promise<{ userId: number; urlHash: string; keyword: string }[]> {
+    if (db) {
+      const res = await db
+        .prepare("SELECT user_id, url_hash, keyword FROM deliveries WHERE status = 'pending' LIMIT 100")
+        .all<{ user_id: number; url_hash: string; keyword: string | null }>();
+      return res.results.map((r) => ({ userId: r.user_id, urlHash: r.url_hash, keyword: r.keyword ?? "" }));
+    }
+    return [...memoryPendingDeliveries.values()];
+  }
+
+  async function getJobByHash(urlHash: string): Promise<JobItem | null> {
+    if (db) {
+      const row = await db.prepare(`${JOB_SELECT} WHERE url_hash = ?`).bind(urlHash).first<JobRow>();
+      if (!row) return null;
+      const tagsRes = await db
+        .prepare("SELECT tag FROM job_tags WHERE url_hash = ? ORDER BY rowid")
+        .bind(urlHash)
+        .all<{ tag: string }>();
+      return rowToJob(row, tagsRes.results.map((r) => r.tag));
+    }
+    const hit = memoryJobs.get(urlHash);
+    if (hit) return hit;
+    const raw = await rawGet(jobArchiveKey(urlHash));
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as JobItem;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Mark one delivery sent (called immediately after each successful send). */
+  async function markDeliverySent(userId: number, urlHash: string): Promise<void> {
+    if (db) {
+      await db
+        .prepare("UPDATE deliveries SET status = 'sent', sent_at = ? WHERE user_id = ? AND url_hash = ?")
+        .bind(Date.now(), userId, urlHash)
+        .run();
+      return;
+    }
+    memoryPendingDeliveries.delete(`${userId}:${urlHash}`);
+    memoryDeliveries.add(`${userId}:${urlHash}`);
+  }
+
   async function listJobs(limit = 1000): Promise<JobItem[]> {
     if (db) {
       const res = await db.prepare(`${JOB_SELECT} ORDER BY published_at DESC LIMIT ?`).bind(limit).all<JobRow>();
@@ -581,8 +753,8 @@ export function createStorage(env: CloudflareBindings) {
     const found = new Set<string>();
     if (urlHashes.length === 0) return found;
     if (db) {
-      for (let i = 0; i < urlHashes.length; i += 200) {
-        const chunk = [...new Set(urlHashes.slice(i, i + 200))];
+      for (let i = 0; i < urlHashes.length; i += 90) {
+        const chunk = [...new Set(urlHashes.slice(i, i + 90))];
         const placeholders = chunk.map(() => "?").join(", ");
         const res = await db
           .prepare(`SELECT url_hash FROM jobs WHERE url_hash IN (${placeholders})`)
@@ -603,11 +775,11 @@ export function createStorage(env: CloudflareBindings) {
     const found = new Set<string>();
     if (urlHashes.length === 0) return found;
     if (db) {
-      for (let i = 0; i < urlHashes.length; i += 200) {
-        const chunk = [...new Set(urlHashes.slice(i, i + 200))];
+      for (let i = 0; i < urlHashes.length; i += 90) {
+        const chunk = [...new Set(urlHashes.slice(i, i + 90))];
         const placeholders = chunk.map(() => "?").join(", ");
         const res = await db
-          .prepare(`SELECT url_hash FROM deliveries WHERE user_id = ? AND url_hash IN (${placeholders})`)
+          .prepare(`SELECT url_hash FROM deliveries WHERE user_id = ? AND url_hash IN (${placeholders}) AND status = 'sent'`)
           .bind(userId, ...chunk)
           .all<{ url_hash: string }>();
         for (const r of res.results) found.add(r.url_hash);
@@ -631,7 +803,7 @@ export function createStorage(env: CloudflareBindings) {
         await db.batch(
           chunk.map((e) =>
             db!
-              .prepare("INSERT OR IGNORE INTO deliveries (user_id, url_hash, sent_at) VALUES (?, ?, ?)")
+              .prepare("INSERT OR IGNORE INTO deliveries (user_id, url_hash, sent_at, status) VALUES (?, ?, ?, 'sent')")
               .bind(e.userId, e.urlHash, now),
           ),
         );
@@ -644,15 +816,15 @@ export function createStorage(env: CloudflareBindings) {
   /** Retention: delete archived jobs older than JOB_RETENTION_DAYS (by listed date). */
   async function pruneOldJobs(retentionDays = JOB_RETENTION_DAYS): Promise<number> {
     const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-    const isOld = (createdAt?: string | null, publishedAt?: string | null) => {
-      const t = parseJobDate(createdAt ?? undefined) ?? parseJobDate(publishedAt ?? undefined);
+    const isOld = (createdAt?: string | null, publishedAt?: string | null, lastSeenAt?: number | null) => {
+      const t = lastSeenAt ?? parseJobDate(createdAt ?? undefined) ?? parseJobDate(publishedAt ?? undefined);
       return t !== null && t < cutoff;
     };
     if (db) {
       const res = await db
-        .prepare("SELECT url_hash, created_at, published_at FROM jobs")
-        .all<{ url_hash: string; created_at: string | null; published_at: string | null }>();
-      const stale = res.results.filter((r) => isOld(r.created_at, r.published_at)).map((r) => r.url_hash);
+        .prepare("SELECT url_hash, created_at, published_at, last_seen_at FROM jobs")
+        .all<{ url_hash: string; created_at: string | null; published_at: string | null; last_seen_at: number | null }>();
+      const stale = res.results.filter((r) => isOld(r.created_at, r.published_at, r.last_seen_at)).map((r) => r.url_hash);
       for (let i = 0; i < stale.length; i += 100) {
         const chunk = stale.slice(i, i + 100);
         await db.batch(
@@ -670,7 +842,7 @@ export function createStorage(env: CloudflareBindings) {
       if (!key.startsWith("job:")) continue;
       try {
         const job = JSON.parse(hit.value) as JobItem;
-        if (isOld(job.publishedAt, job.publishedAt)) {
+        if (isOld(job.publishedAt, job.publishedAt, job.lastSeenAt)) {
           memoryStore.delete(key);
           memoryJobs.delete(key.slice(4));
           removed++;
@@ -680,7 +852,7 @@ export function createStorage(env: CloudflareBindings) {
       }
     }
     for (const [hash, job] of [...memoryJobs.entries()]) {
-      if (!memoryStore.has(jobArchiveKey(hash)) && isOld(job.publishedAt, job.publishedAt)) {
+      if (!memoryStore.has(jobArchiveKey(hash)) && isOld(job.publishedAt, job.publishedAt, job.lastSeenAt)) {
         memoryJobs.delete(hash);
         removed++;
       }
@@ -733,11 +905,56 @@ export function createStorage(env: CloudflareBindings) {
     await rawPut(feedStateKey(urlHash), JSON.stringify(state));
   }
 
+  /** Bulk-load feed states by urlHash (one IN query per ≤90 keys). */
+  async function getFeedStates(urlHashes: string[]): Promise<Map<string, FeedState>> {
+    const out = new Map<string, FeedState>();
+    if (urlHashes.length === 0) return out;
+    if (db) {
+      for (let i = 0; i < urlHashes.length; i += 90) {
+        const chunk = [...new Set(urlHashes.slice(i, i + 90))];
+        const placeholders = chunk.map(() => "?").join(", ");
+        const res = await db
+          .prepare(`SELECT key, value FROM store WHERE key IN (${placeholders})`)
+          .bind(...chunk.map(feedStateKey))
+          .all<{ key: string; value: string }>();
+        for (const r of res.results) {
+          try {
+            out.set(r.key.slice("feedstate:".length), JSON.parse(r.value) as FeedState);
+          } catch {
+            // skip corrupt record
+          }
+        }
+      }
+      return out;
+    }
+    for (const h of urlHashes) {
+      const raw = await rawGet(feedStateKey(h));
+      if (raw) {
+        try {
+          out.set(h, JSON.parse(raw) as FeedState);
+        } catch {
+          // skip corrupt record
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Bulk-save feed states in one batched write. */
+  async function saveFeedStates(entries: { urlHash: string; state: FeedState }[]): Promise<void> {
+    if (entries.length === 0) return;
+    await batchWrite(
+      entries.map((e) => ({ key: feedStateKey(e.urlHash), value: JSON.stringify(e.state) })),
+    );
+  }
+
   return {
     getUser, saveUser, ensureUser, addKeyword, removeKeyword, setPaused, listUsers, listMatchableUsers,
     hasSeen, markSeen, saveJob, listJobs, findJobsByKeywords, saveSearch, getSearch,
     getFeedState, saveFeedState, touchForceFetch, filterSeen, batchWrite, writeSeenAndJobs,
     findExistingJobHashes, filterDelivered, recordDeliveries, pruneOldJobs, urlHashOf,
+    claimAndPersist, getPendingDeliveries, getJobByHash, markDeliverySent,
+    getFeedStates, saveFeedStates,
   };
 }
 

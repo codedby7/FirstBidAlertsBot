@@ -16,6 +16,8 @@ export interface JobItem {
   /** Structured tags/skills/categories from the source, when available. */
   tags?: string[];
   category?: string;
+  /** Epoch ms of the last poll that included this job (retention input). */
+  lastSeenAt?: number;
 }
 
 export type FeedFormat =
