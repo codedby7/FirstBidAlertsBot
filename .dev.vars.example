@@ -1,0 +1,16 @@
+# Copy to .dev.vars for local dev:  cp .dev.vars.example .dev.vars
+# Production: npx wrangler secret put <NAME>   (see README)
+BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
+# Legacy alias accepted if TELEGRAM_WEBHOOK_SECRET is unset:
+WEBHOOK_SECRET=
+# Header X-Webhook-Secret required by POST /webhook/job when set:
+INGEST_WEBHOOK_SECRET=
+# Optional: comma-separated RSS/Atom feed URLs (overrides defaults in src/services/feeds.ts)
+FEED_URLS=
+# Optional: JSON from getMe (normally set as a var in wrangler.jsonc)
+BOT_INFO=
+# Optional: comma-separated Telegram user IDs allowed to use admin-only handlers
+ADMIN_IDS=
+# Optional: bearer token required to call /admin/* when set
+ADMIN_TOKEN=

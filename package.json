@@ -1,0 +1,24 @@
+{
+  "name": "firstbid",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types --env-interface CloudflareBindings",
+    "typecheck": "tsc --noEmit",
+    "set-webhook": "bun run scripts/set-webhook.ts",
+    "sync-profile": "bun run scripts/sync-bot-profile.ts"
+  },
+  "dependencies": {
+    "grammy": "^1.35.0",
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250317.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "firstbid",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-03-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    // BOT_INFO: JSON from GET https://api.telegram.org/bot<TOKEN>/getMe
+    // Paste it here to skip a getMe() call on every cold start,
+    // e.g. "BOT_INFO": "{\"id\":123,\"is_bot\":true,\"first_name\":\"FirstBidAlerts\",\"username\":\"FirstBidAlertsBot\"}"
+    // "BOT_INFO": ""
+  },
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      // Create with: npx wrangler kv namespace create KV
+      // then paste the printed id (and preview_id) here.
+      "id": "00000000000000000000000000000000",
+      "preview_id": "00000000000000000000000000000000"
+    }
+  ]
+  // Secrets (do NOT put here): BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, INGEST_WEBHOOK_SECRET
+  //   npx wrangler secret put BOT_TOKEN
+  // Optional var: FEED_URLS (comma-separated RSS URLs overriding src/services/feeds.ts defaults)
+}
